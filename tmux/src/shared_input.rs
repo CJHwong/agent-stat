@@ -114,10 +114,7 @@ fn branch_commands(commands: &str) -> String {
 }
 
 pub fn install(options: &Options) -> io::Result<()> {
-    let _lock = rt::lock(
-        &shared::endpoint(options)?.with_extension("bindings.lock"),
-        false,
-    )?;
+    let _lock = rt::lock(&shared::bindings_lock(options)?, false)?;
     let current = current_bindings(options)?;
     let saved = model::tmux(
         &options.socket,

@@ -2022,6 +2022,108 @@ fn shared_sidebars_keep_mouse_keyboard_new_windows_and_service_recovery() {
         );
     }
 }
+fn shared_services(sandbox: &Sandbox) -> Vec<u32> {
+    let socket = sandbox.socket.to_string_lossy();
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,args="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains(&*socket) && line.trim_end().ends_with("shared-serve"))
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+fn wait_for_shared_services(sandbox: &Sandbox, count: usize) -> Vec<u32> {
+    let deadline = SystemTime::now() + SETTLE;
+    loop {
+        let pids = shared_services(sandbox);
+        if pids.len() == count {
+            return pids;
+        }
+        if SystemTime::now() >= deadline {
+            panic!("expected {count} shared services, found {pids:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The system deletes old regular files in /tmp at midnight. The service lock
+/// used to live there, and flock on a replaced inode let a second renderer run.
+#[test]
+fn a_deleted_service_lock_does_not_start_a_second_renderer() {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("lock", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    success(sandbox.command("lock", "enable").output().unwrap());
+    let service = wait_for_shared_services(&sandbox, 1)[0];
+    let listing = Command::new("lsof")
+        .args(["-p", &service.to_string(), "-Fn"])
+        .output()
+        .unwrap();
+    let locks = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .filter(|path| path.ends_with(".lock"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(!locks.is_empty(), "no service lock listed for {service}");
+    for lock in &locks {
+        fs::remove_file(lock).unwrap();
+    }
+    let mut second = sandbox
+        .command("lock", "shared-serve")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = SystemTime::now() + SETTLE;
+    while SystemTime::now() < deadline && second.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let status = second.try_wait().unwrap();
+    if status.is_none() {
+        let _ = second.kill();
+        let _ = second.wait();
+        panic!("a second renderer started after the lock was deleted");
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = second.stderr.take() {
+        std::io::Read::read_to_string(&mut pipe, &mut stderr).unwrap();
+    }
+    assert!(
+        status.unwrap().success(),
+        "second service failed: {stderr}\nstate: {:?}",
+        fs::read_dir(sandbox.root.join("state"))
+            .map(|entries| entries
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect::<Vec<_>>())
+            .unwrap_or_default()
+    );
+    assert_eq!(shared_services(&sandbox), vec![service]);
+}
+
 impl Client {
     fn attach(sandbox: &Sandbox, session: &str) -> Self {
         Self::open(sandbox, &["attach-session", "-t", session])

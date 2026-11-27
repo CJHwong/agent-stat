@@ -157,21 +157,25 @@ fn store(newest: &Path, history: &Path, snapshot: &Snapshot) -> io::Result<()> {
     }
     rt::atomic_write(newest, &serde_json::to_vec(snapshot)?)
 }
+/// A session id survives a rename, so the monitor and its lock use the id even
+/// when the caller names the session.
+pub fn session_id(options: &Options) -> io::Result<String> {
+    if options.session.starts_with('$') {
+        return Ok(options.session.clone());
+    }
+    model::tmux(
+        &options.socket,
+        &[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("{}:", options.session),
+            "#{session_id}",
+        ],
+    )
+}
 pub fn monitor_lock(options: &Options) -> io::Result<PathBuf> {
-    let session = if options.session.starts_with('$') {
-        options.session.clone()
-    } else {
-        model::tmux(
-            &options.socket,
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                &format!("{}:", options.session),
-                "#{session_id}",
-            ],
-        )?
-    };
+    let session = session_id(options)?;
     let hash = format!("{:x}", Sha256::digest(options.socket.as_bytes()));
     Ok(rt::state_root()?.join(format!(
         "{}-session{}.monitor.lock",
@@ -1061,6 +1065,17 @@ fn restore_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_id_is_kept_without_asking_tmux() {
+        let options = Options {
+            socket: "/nonexistent/tmux.sock".into(),
+            session: "$24".into(),
+            ..Options::default()
+        };
+        assert_eq!(session_id(&options).unwrap(), "$24");
+    }
+
     fn agent_snapshot(identifiers: &[&str]) -> Snapshot {
         Snapshot {
             version: 1,

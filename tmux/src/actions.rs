@@ -706,7 +706,7 @@ pub fn start_monitor(options: &Options) -> io::Result<()> {
             "--socket",
             &options.socket,
             "--session",
-            &rt::canonical(options)?,
+            &crate::recovery::session_id(options)?,
             "monitor",
         ])
         .stdin(Stdio::null())

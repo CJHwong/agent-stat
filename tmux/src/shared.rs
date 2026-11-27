@@ -9,21 +9,65 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
-pub(crate) fn endpoint(options: &Options) -> io::Result<PathBuf> {
+fn key(options: &Options) -> io::Result<String> {
     let socket = fs::canonicalize(&options.socket)?;
     let hash = format!(
         "{:x}",
         Sha256::digest(socket.as_os_str().as_encoded_bytes())
     );
+    Ok(hash[..16].to_owned())
+}
+pub(crate) fn endpoint(options: &Options) -> io::Result<PathBuf> {
     // macOS limits Unix socket paths to 104 bytes. Workspace paths can exceed that.
     let root = PathBuf::from(format!("/tmp/agent-stat-tmux-{}", unsafe {
         libc::geteuid()
     }));
     rt::private_dir(&root)?;
-    Ok(root.join(format!("shared-{}.sock", &hash[..16])))
+    Ok(root.join(format!("shared-{}.sock", key(options)?)))
+}
+/// The lock lives under the state root, never in /tmp. The system deletes old
+/// regular files in /tmp, and flock binds to the inode: one deleted lock file
+/// lets a second service take a lock on the new inode and run beside the first.
+fn lock_file(options: &Options) -> io::Result<PathBuf> {
+    Ok(rt::state_root()?.join(format!("shared-{}.lock", key(options)?)))
+}
+pub(crate) fn bindings_lock(options: &Options) -> io::Result<PathBuf> {
+    Ok(rt::state_root()?.join(format!("shared-{}.bindings.lock", key(options)?)))
+}
+fn pid_file(options: &Options) -> io::Result<PathBuf> {
+    Ok(rt::state_root()?.join(format!("shared-{}.pid", key(options)?)))
+}
+fn is_service(pid: u32, socket: &str) -> bool {
+    crate::commands::arguments(pid)
+        .map(|arguments| service_arguments(&arguments, socket))
+        .unwrap_or(false)
+}
+fn service_arguments(arguments: &[String], socket: &str) -> bool {
+    arguments.iter().any(|argument| argument == "shared-serve")
+        && arguments
+            .windows(2)
+            .any(|pair| pair == ["--socket", socket])
+}
+/// A live service is the guard against a second renderer, because the tmux
+/// option and the state file outlive a deleted lock file.
+fn live_service(options: &Options) -> Option<u32> {
+    let recorded = pid_file(options)
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse::<u32>().ok());
+    let published = model::tmux(
+        &options.socket,
+        &["show-option", "-sqv", "@window_sidebar_service_pid"],
+    )
+    .ok()
+    .and_then(|text| text.trim().parse::<u32>().ok());
+    recorded
+        .into_iter()
+        .chain(published)
+        .find(|pid| *pid != std::process::id() && is_service(*pid, &options.socket))
 }
 
 pub fn enabled(options: &Options) -> io::Result<bool> {
@@ -41,19 +85,17 @@ pub fn start(options: &Options) -> io::Result<()> {
     if !roles.lines().any(|role| role == "1") {
         return Ok(());
     }
-    shared_input::install(options)?;
-    let path = endpoint(options)?;
-    let Some(lock) = rt::lock(&path.with_extension("lock"), true)? else {
+    if live_service(options).is_some() {
         return Ok(());
-    };
-    drop(lock);
+    }
+    shared_input::install(options)?;
     let mut command = Command::new(env::current_exe()?);
     command
         .args([
             "--socket",
             &options.socket,
             "--session",
-            &options.session,
+            &crate::recovery::session_id(options)?,
             "shared-serve",
         ])
         .stdin(Stdio::null())
@@ -73,24 +115,9 @@ pub fn start(options: &Options) -> io::Result<()> {
 }
 
 pub fn stop(options: &Options) -> io::Result<()> {
-    let path = endpoint(options)?;
-    let text = match fs::read_to_string(path.with_extension("pid")) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let pid = text.trim().parse::<u32>().map_err(io::Error::other)?;
-    let arguments = match crate::commands::arguments(pid) {
-        Ok(arguments) => arguments,
-        Err(_) => return Ok(()),
-    };
-    if !arguments.iter().any(|argument| argument == "shared-serve")
-        || !arguments
-            .windows(2)
-            .any(|pair| pair == ["--socket", &options.socket])
-    {
+    let Some(pid) = live_service(options) else {
         return Ok(());
-    }
+    };
     if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
@@ -98,7 +125,7 @@ pub fn stop(options: &Options) -> io::Result<()> {
         }
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    while rt::lock(&path.with_extension("lock"), true)?.is_none() {
+    while rt::lock(&lock_file(options)?, true)?.is_none() {
         if Instant::now() >= deadline {
             return Err(io::Error::other("Shared service did not stop"));
         }
@@ -392,21 +419,72 @@ impl Service {
     }
 }
 
-pub fn run(options: &Options) -> io::Result<()> {
-    let path = endpoint(options)?;
-    let Some(_lock) = rt::lock(&path.with_extension("lock"), true)? else {
+const ENDPOINT_SWEEP_AGE: Duration = Duration::from_secs(60);
+
+fn endpoint_is_stale(age: Duration, pid: Option<u32>, live: bool) -> bool {
+    age >= ENDPOINT_SWEEP_AGE && !(pid.is_some() && live)
+}
+
+/// Remove endpoint sockets whose service is gone. The system also deletes
+/// regular files in /tmp, so a socket can outlive the process that bound it.
+fn sweep_endpoints(options: &Options) -> io::Result<()> {
+    let keep = endpoint(options)?;
+    let Some(root) = keep.parent() else {
         return Ok(());
     };
+    let state = rt::state_root()?;
+    let now = SystemTime::now();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if path == keep || !name.starts_with("shared-") || !name.ends_with(".sock") {
+            continue;
+        }
+        let age = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .unwrap_or_default();
+        let stem = name.trim_end_matches(".sock");
+        let recorded = state.join(format!("{stem}.pid"));
+        let pid = fs::read_to_string(&recorded)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        let live = pid.is_some_and(|pid| {
+            crate::commands::arguments(pid)
+                .map(|arguments| arguments.iter().any(|argument| argument == "shared-serve"))
+                .unwrap_or(false)
+        });
+        if endpoint_is_stale(age, pid, live) {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&recorded);
+        }
+    }
+    Ok(())
+}
+
+pub fn run(options: &Options) -> io::Result<()> {
+    let Some(_lock) = rt::lock(&lock_file(options)?, true)? else {
+        return Ok(());
+    };
+    if let Some(pid) = live_service(options) {
+        rt::log(&format!("Shared service already running: {pid}"));
+        return Ok(());
+    }
+    sweep_endpoints(options)?;
+    let path = endpoint(options)?;
     match fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     let socket = UnixDatagram::bind(&path)?;
-    rt::atomic_write(
-        &path.with_extension("pid"),
-        std::process::id().to_string().as_bytes(),
-    )?;
+    let pid_path = pid_file(options)?;
+    rt::atomic_write(&pid_path, std::process::id().to_string().as_bytes())?;
     model::tmux(
         &options.socket,
         &[
@@ -442,6 +520,10 @@ pub fn run(options: &Options) -> io::Result<()> {
         }
     }
     fs::remove_file(path)?;
+    if fs::read_to_string(&pid_path).is_ok_and(|text| text.trim() == std::process::id().to_string())
+    {
+        let _ = fs::remove_file(&pid_path);
+    }
     Ok(())
 }
 
@@ -641,6 +723,33 @@ mod tests {
                 .unwrap()
                 .contains("Renamed")
         );
+    }
+
+    #[test]
+    fn service_arguments_require_the_action_and_matching_socket() {
+        let arguments = [
+            "agent-stat-tmux",
+            "--socket",
+            "/tmp/first",
+            "--session",
+            "$1",
+            "shared-serve",
+        ]
+        .map(str::to_owned);
+        assert!(service_arguments(&arguments, "/tmp/first"));
+        assert!(!service_arguments(&arguments, "/tmp/second"));
+        let monitor = ["agent-stat-tmux", "--socket", "/tmp/first", "monitor"].map(str::to_owned);
+        assert!(!service_arguments(&monitor, "/tmp/first"));
+    }
+
+    #[test]
+    fn endpoint_sweep_spares_young_and_live_endpoints() {
+        let young = Duration::from_secs(5);
+        let old = Duration::from_secs(120);
+        assert!(!endpoint_is_stale(young, None, false));
+        assert!(!endpoint_is_stale(old, Some(7), true));
+        assert!(endpoint_is_stale(old, None, false));
+        assert!(endpoint_is_stale(old, Some(7), false));
     }
 
     #[test]
