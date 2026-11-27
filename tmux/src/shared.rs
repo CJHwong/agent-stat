@@ -436,8 +436,11 @@ impl Service {
 
 const ENDPOINT_SWEEP_AGE: Duration = Duration::from_secs(60);
 
+/// Only a socket this state root recorded may be removed. A socket with no
+/// record belongs to another state root, such as a test sandbox, and its
+/// service may be live. Deleting it would orphan that service from its clients.
 fn endpoint_is_stale(age: Duration, pid: Option<u32>, live: bool) -> bool {
-    age >= ENDPOINT_SWEEP_AGE && !(pid.is_some() && live)
+    age >= ENDPOINT_SWEEP_AGE && pid.is_some() && !live
 }
 
 /// Remove endpoint sockets whose service is gone. The system also deletes
@@ -506,14 +509,17 @@ pub fn run(options: &Options) -> io::Result<()> {
     }
     sweep_endpoints(options)?;
     let path = endpoint(options)?;
+    // Record the pid before the socket exists, so a sweep in any other process
+    // sees a live owner from the first instant the socket can be reached.
+    let pid_path = pid_file(options)?;
+    rt::atomic_write(&pid_path, std::process::id().to_string().as_bytes())?;
     match fs::remove_file(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let socket = UnixDatagram::bind(&path)?;
-    let pid_path = pid_file(options)?;
-    rt::atomic_write(&pid_path, std::process::id().to_string().as_bytes())?;
+    let mut socket = UnixDatagram::bind(&path)?;
+    let mut verified = Instant::now();
     model::tmux(
         &options.socket,
         &[
@@ -534,6 +540,20 @@ pub fn run(options: &Options) -> io::Result<()> {
     let mut refreshed = Instant::now() - Duration::from_secs(1);
     let mut quiet = Instant::now();
     loop {
+        // A socket file can vanish under a live service. Without the path every
+        // client click fails, and nothing restarts the service, so bind it again.
+        if verified.elapsed() >= Duration::from_secs(1) {
+            if fs::metadata(&path).is_err() {
+                match UnixDatagram::bind(&path) {
+                    Ok(rebound) => {
+                        socket = rebound;
+                        rt::log("Shared socket rebound");
+                    }
+                    Err(error) => rt::log(&format!("Shared rebind: {error}")),
+                }
+            }
+            verified = Instant::now();
+        }
         let interval = poll_interval(quiet.elapsed());
         if refreshed.elapsed() >= interval {
             let Some(changed) = service.refresh(options)? else {
@@ -786,12 +806,13 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_sweep_spares_young_and_live_endpoints() {
+    fn endpoint_sweep_spares_young_live_and_foreign_endpoints() {
         let young = Duration::from_secs(5);
         let old = Duration::from_secs(120);
         assert!(!endpoint_is_stale(young, None, false));
         assert!(!endpoint_is_stale(old, Some(7), true));
-        assert!(endpoint_is_stale(old, None, false));
+        // Another state root owns this socket, so this service must not judge it.
+        assert!(!endpoint_is_stale(old, None, false));
         assert!(endpoint_is_stale(old, Some(7), false));
     }
 

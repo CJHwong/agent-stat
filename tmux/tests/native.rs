@@ -2124,6 +2124,55 @@ fn a_deleted_service_lock_does_not_start_a_second_renderer() {
     assert_eq!(shared_services(&sandbox), vec![service]);
 }
 
+/// Another state root once swept a live service's socket. The service kept its
+/// orphaned descriptor and answered no client, so it must bind the path again.
+#[test]
+fn a_removed_service_socket_is_bound_again() {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("socket", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    success(sandbox.command("socket", "enable").output().unwrap());
+    let service = wait_for_shared_services(&sandbox, 1)[0];
+    let listing = Command::new("lsof")
+        .args(["-p", &service.to_string(), "-Fn"])
+        .output()
+        .unwrap();
+    let socket = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .find(|path| path.ends_with(".sock"))
+        .expect("service socket")
+        .to_owned();
+    fs::remove_file(&socket).unwrap();
+    let deadline = SystemTime::now() + SETTLE;
+    while SystemTime::now() < deadline && !Path::new(&socket).exists() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        Path::new(&socket).exists(),
+        "service did not bind {socket} again"
+    );
+}
+
 impl Client {
     fn attach(sandbox: &Sandbox, session: &str) -> Self {
         Self::open(sandbox, &["attach-session", "-t", session])

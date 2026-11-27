@@ -163,10 +163,9 @@ fn install_binding(
     input: &str,
 ) -> io::Result<()> {
     let existing = current.get(key);
-    if existing.is_some_and(|command| command.contains("shared-input") && command.contains(binary))
-    {
-        return Ok(());
-    }
+    // Rewrite our own binding too: an install keeps the same key names, and a
+    // changed command must reach an existing server. The original stays in
+    // @shared_original_bindings, so the fallback does not move.
     if let Some(command) = existing.filter(|command| !command.contains("shared-input")) {
         originals.insert(key.into(), command.clone());
     }
@@ -195,8 +194,10 @@ fn install_binding(
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('$', "\\$");
-    // The client queue must retain key order while each helper sends its event.
-    let branch = format!("run-shell \"{quoted}\"");
+    // The client queue must retain key order while each helper sends its event,
+    // so the helper stays in the foreground. Its failure goes to the log, not
+    // into the pane: a broken socket must not paint errors over the content.
+    let branch = format!("run-shell \"{quoted} >/dev/null 2>&1 || true\"");
     let mut args = vec!["bind-key", "-T", "root", key, "if-shell", "-F"];
     if mouse {
         args.extend(["-t", "="]);
