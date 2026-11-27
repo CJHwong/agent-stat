@@ -110,7 +110,12 @@ pub fn start(options: &Options) -> io::Result<()> {
             }
         });
     }
-    command.spawn()?;
+    let mut child = command.spawn()?;
+    // The caller outlives the service, so a dropped handle would leave a zombie
+    // whenever a spawn loses the lock and exits at once.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 

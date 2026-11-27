@@ -722,7 +722,11 @@ pub fn start_monitor(options: &Options) -> io::Result<()> {
             }
         });
     }
-    command.spawn()?;
+    let mut child = command.spawn()?;
+    // Reap the monitor if it exits while this caller still runs.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 pub fn overlay(options: &Options, help: bool) -> io::Result<()> {
