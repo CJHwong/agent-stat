@@ -191,20 +191,56 @@ pub fn redact(command: &str) -> String {
         .into_owned()
 }
 
+pub const ENTRY_FORMAT: &str = "#{window_id}\t#{window_index}\t#{window_active}\t#{pane_id}\t#{pane_current_path}\t#{@window_sidebar}\t#{pane_title}\t#{pane_active}\t#{host}\t#{pane_current_command}\t#{pane_pid}\t#{@window_sidebar_label}\t#{pane_last}\t#{@window_sidebar_seen}\t#{@window_sidebar_window_label}\t#{@window_sidebar_target}\t#{@window_sidebar_recovery}";
+
+/// One `list-panes -a` answers both the shared renderer's pane discovery and its
+/// entries, so an idle service spawns one tmux client per tick, not two.
+pub fn row_format() -> String {
+    format!(
+        "{ENTRY_FORMAT}\t#{{session_id}}\t#{{pane_width}}\t#{{pane_height}}\t#{{@shared_sidebar}}"
+    )
+}
+
 pub fn entries(
     socket: &str,
     session: &str,
     processes: &HashMap<u32, Process>,
 ) -> io::Result<Vec<Entry>> {
-    let format = "#{window_id}\t#{window_index}\t#{window_active}\t#{pane_id}\t#{pane_current_path}\t#{@window_sidebar}\t#{pane_title}\t#{pane_active}\t#{host}\t#{pane_current_command}\t#{pane_pid}\t#{@window_sidebar_label}\t#{pane_last}\t#{@window_sidebar_seen}\t#{@window_sidebar_window_label}\t#{@window_sidebar_target}\t#{@window_sidebar_recovery}";
-    let text = tmux(socket, &["list-panes", "-s", "-t", session, "-F", format])?;
+    let text = tmux(
+        socket,
+        &["list-panes", "-s", "-t", session, "-F", ENTRY_FORMAT],
+    )?;
+    Ok(parse_entries(&text, None, processes))
+}
+
+/// Parse rows already fetched with `row_format`, keeping only this session.
+pub fn entries_from(text: &str, session: &str, processes: &HashMap<u32, Process>) -> Vec<Entry> {
+    parse_entries(text, Some(session), processes)
+}
+
+fn parse_entries(
+    text: &str,
+    session: Option<&str>,
+    processes: &HashMap<u32, Process>,
+) -> Vec<Entry> {
+    fn fields_of<'a>(line: &'a str, session: Option<&str>) -> Option<Vec<&'a str>> {
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if session.is_some() && fields.len() != 21 {
+            return None;
+        }
+        if fields.len() < 17 || session.is_some_and(|session| fields[17] != session) {
+            return None;
+        }
+        Some(fields)
+    }
     let mut result = Vec::new();
     for line in text.lines() {
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 17 || !fields[5].is_empty() {
+        let Some(fields) = fields_of(line, session) else {
             continue;
+        };
+        if fields[5].is_empty() {
+            result.push(entry(&fields, processes));
         }
-        result.push(entry(&fields, processes));
     }
     for entry in &mut result {
         if !entry.window_active {
@@ -212,9 +248,8 @@ pub fn entries(
         }
     }
     let active_content = text.lines().find_map(|line| {
-        let fields: Vec<_> = line.split('\t').collect();
-        (fields.len() == 17 && fields[2] == "1" && fields[7] == "1" && fields[5].is_empty())
-            .then(|| fields[3])
+        let fields = fields_of(line, session)?;
+        (fields[2] == "1" && fields[7] == "1" && fields[5].is_empty()).then(|| fields[3])
     });
     if let Some(pane) = active_content {
         for entry in &mut result {
@@ -227,7 +262,7 @@ pub fn entries(
         }
     }
     result.sort_by_key(|entry| entry.index);
-    Ok(result)
+    result
 }
 
 fn entry(fields: &[&str], processes: &HashMap<u32, Process>) -> Entry {
@@ -368,6 +403,27 @@ pub fn select(socket: &str, entry: &Entry) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entries_from_keeps_only_the_named_session() {
+        let row = |session: &str, pane: &str, title: &str| {
+            [
+                "@0", "0", "1", pane, "/work", "", title, "1", "host", "zsh", "1", "", "", "", "",
+                "", "", session, "28", "40", "",
+            ]
+            .join("\t")
+        };
+        let text = format!(
+            "{}\n{}",
+            row("$1", "%1", "First"),
+            row("$2", "%2", "Second")
+        );
+        let entries = entries_from(&text, "$1", &HashMap::new());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "First");
+        assert!(entries[0].active);
+    }
+
     #[test]
     fn descendant_selection_keeps_roots_and_children_without_cycles() {
         let parents = HashMap::from([(10, 1), (11, 10), (12, 11), (20, 1), (30, 31), (31, 30)]);

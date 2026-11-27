@@ -141,7 +141,18 @@ fn snapshot(
     reader: &mut events::Reader,
     processes: &std::collections::HashMap<u32, model::Process>,
 ) -> io::Result<Vec<model::Entry>> {
-    let mut entries = model::entries(&options.socket, &options.session, processes)?;
+    let entries = model::entries(&options.socket, &options.session, processes)?;
+    snapshot_from(entries, options, reader, processes)
+}
+
+/// The shared renderer already holds one pane listing for every session, so it
+/// passes the entries in instead of asking tmux for the same rows again.
+fn snapshot_from(
+    mut entries: Vec<model::Entry>,
+    options: &Options,
+    reader: &mut events::Reader,
+    processes: &std::collections::HashMap<u32, model::Process>,
+) -> io::Result<Vec<model::Entry>> {
     reader.refresh()?;
     reader.decorate(&mut entries, processes);
     for entry in &mut entries {

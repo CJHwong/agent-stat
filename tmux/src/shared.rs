@@ -143,48 +143,45 @@ struct Pane {
     height: u16,
 }
 
-fn parse_pane(fields: &[&str]) -> io::Result<Option<Pane>> {
-    if fields.len() != 8 || fields[5] != "1" {
-        return Ok(None);
-    }
-    Ok(Some(Pane {
-        id: fields[0].into(),
-        session: fields[1].into(),
-        window: fields[2].into(),
-        width: fields[3].parse().map_err(io::Error::other)?,
-        height: fields[4].parse().map_err(io::Error::other)?,
-    }))
+/// One `list-panes -a` serves pane discovery and every session's entries.
+struct Rows {
+    text: String,
+    panes: Vec<Pane>,
+    roots: HashSet<u32>,
 }
 
-fn panes(options: &Options) -> io::Result<(Vec<Pane>, HashSet<u32>)> {
-    let rows = model::tmux(
-        &options.socket,
-        &[
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_id}\t#{session_id}\t#{window_id}\t#{pane_width}\t#{pane_height}\t#{@shared_sidebar}\t#{pane_pid}\t#{@window_sidebar}",
-        ],
-    )?;
-    let mut panes = Vec::new();
-    let mut roots = HashSet::new();
-    for row in rows.lines() {
-        let fields = row.split('\t').collect::<Vec<_>>();
-        if fields.len() != 8 {
-            continue;
+impl Rows {
+    fn read(options: &Options) -> io::Result<Self> {
+        let text = model::tmux(
+            &options.socket,
+            &["list-panes", "-a", "-F", &model::row_format()],
+        )?;
+        let mut panes = Vec::new();
+        let mut roots = HashSet::new();
+        for row in text.lines() {
+            let fields = row.split('\t').collect::<Vec<_>>();
+            if fields.len() != 21 {
+                continue;
+            }
+            let root = fields[10]
+                .parse::<u32>()
+                .ok()
+                .filter(|pid| *pid > 0 && fields[5].is_empty());
+            if let Some(pid) = root {
+                roots.insert(pid);
+            }
+            if fields[20] == "1" {
+                panes.push(Pane {
+                    id: fields[3].into(),
+                    session: fields[17].into(),
+                    window: fields[0].into(),
+                    width: fields[18].parse().map_err(io::Error::other)?,
+                    height: fields[19].parse().map_err(io::Error::other)?,
+                });
+            }
         }
-        let root = fields[6]
-            .parse::<u32>()
-            .ok()
-            .filter(|pid| *pid > 0 && fields[7].is_empty());
-        if let Some(pid) = root {
-            roots.insert(pid);
-        }
-        if let Some(pane) = parse_pane(&fields)? {
-            panes.push(pane);
-        }
+        Ok(Self { text, panes, roots })
     }
-    Ok((panes, roots))
 }
 
 pub(crate) fn publish(options: &Options, pane: &str, frame: &[u8]) -> io::Result<()> {
@@ -328,51 +325,65 @@ fn reuse_rows(
 }
 
 impl Service {
-    fn refresh(&mut self, options: &Options) -> io::Result<bool> {
-        let (panes, roots) = panes(options)?;
-        if panes.is_empty() {
-            return Ok(false);
+    /// None means no shared sidebar remains, so the service exits. Some(true)
+    /// means a row set or a drawn frame changed, which keeps the poll fast.
+    fn refresh(&mut self, options: &Options) -> io::Result<Option<bool>> {
+        let rows = Rows::read(options)?;
+        if rows.panes.is_empty() {
+            return Ok(None);
         }
         if self.scanned.elapsed() >= Duration::from_secs(1) {
-            self.processes = model::processes_for_roots(&roots)?;
+            self.processes = model::processes_for_roots(&rows.roots)?;
             self.scanned = Instant::now();
         }
-        let sessions = panes
+        let sessions = rows
+            .panes
             .iter()
             .map(|pane| pane.session.clone())
             .collect::<HashSet<_>>();
         let mut entries = HashMap::new();
+        let mut changed = false;
         for session in sessions {
             let target = Options {
                 session: session.clone(),
                 ..options.clone()
             };
-            match crate::snapshot(&target, &mut self.reader, &self.processes) {
-                Ok(rows) => {
-                    let rows = reuse_rows(self.entries.get(&session), rows);
-                    entries.insert(session, rows);
+            let fresh = model::entries_from(&rows.text, &session, &self.processes);
+            let previous = self.entries.get(&session);
+            match crate::snapshot_from(fresh, &target, &mut self.reader, &self.processes) {
+                Ok(fresh) => {
+                    changed |= previous.is_none_or(|previous| previous.as_ref() != &fresh);
+                    entries.insert(session, reuse_rows(previous, fresh));
                 }
                 Err(error) => rt::log(&format!("Shared session: {error}")),
             }
         }
-        let live = panes
+        let live = rows
+            .panes
             .iter()
             .map(|pane| pane.id.clone())
             .collect::<HashSet<_>>();
+        let before = self.sidebars.len();
         self.sidebars.retain(|pane, _| live.contains(pane));
-        for pane in panes {
+        changed |= self.sidebars.len() != before;
+        for pane in rows.panes {
             if let Some(rows) = entries.get(&pane.session) {
-                self.refresh_pane(options, pane, Arc::clone(rows));
+                changed |= self.refresh_pane(options, pane, Arc::clone(rows));
             }
         }
         self.wheel
             .sessions
             .retain(|session, _| entries.contains_key(session));
         self.entries = entries;
-        Ok(true)
+        Ok(Some(changed))
     }
 
-    fn refresh_pane(&mut self, options: &Options, pane: Pane, entries: Arc<Vec<model::Entry>>) {
+    fn refresh_pane(
+        &mut self,
+        options: &Options,
+        pane: Pane,
+        entries: Arc<Vec<model::Entry>>,
+    ) -> bool {
         let id = pane.id.clone();
         let sidebar = self.sidebars.entry(id).or_insert_with(|| Sidebar {
             pane: pane.clone(),
@@ -381,30 +392,32 @@ impl Service {
             entries: Arc::clone(&entries),
         });
         if !sidebar.refresh(pane, entries) {
-            return;
+            return false;
         }
         // A pane can close between discovery and output. Other sidebars must continue.
         if let Err(error) = sidebar.draw(options) {
             rt::log(&format!("Shared frame: {error}"));
         }
+        true
     }
 
-    fn receive(&mut self, options: &Options, socket: &UnixDatagram) -> io::Result<()> {
+    fn receive(&mut self, options: &Options, socket: &UnixDatagram) -> io::Result<bool> {
         let mut buffer = [0u8; 4096];
         match socket.recv(&mut buffer) {
             Ok(length) => {
                 let request: shared_input::Request = serde_json::from_slice(&buffer[..length])?;
                 let event = shared_input::event(&request.input)?;
                 let Some(sidebar) = self.sidebars.get_mut(&request.pane) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 if !self
                     .wheel
                     .accepts(&sidebar.pane.session, &event, Instant::now())
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 sidebar.input(options, request, event)?;
+                Ok(true)
             }
             Err(error)
                 if matches!(
@@ -412,10 +425,12 @@ impl Service {
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
-                ) => {}
-            Err(error) => return Err(error),
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 }
 
@@ -467,6 +482,20 @@ fn sweep_endpoints(options: &Options) -> io::Result<()> {
     Ok(())
 }
 
+/// A changed frame keeps the poll fast. A quiet sidebar polls four times slower:
+/// a changed window or a new agent status may take half a second to show.
+const ACTIVE_INTERVAL: Duration = Duration::from_millis(150);
+const IDLE_INTERVAL: Duration = Duration::from_millis(500);
+const IDLE_AFTER: Duration = Duration::from_secs(2);
+
+fn poll_interval(quiet: Duration) -> Duration {
+    if quiet >= IDLE_AFTER {
+        IDLE_INTERVAL
+    } else {
+        ACTIVE_INTERVAL
+    }
+}
+
 pub fn run(options: &Options) -> io::Result<()> {
     let Some(_lock) = rt::lock(&lock_file(options)?, true)? else {
         return Ok(());
@@ -503,20 +532,27 @@ pub fn run(options: &Options) -> io::Result<()> {
         wheel: WheelRepeat::default(),
     };
     let mut refreshed = Instant::now() - Duration::from_secs(1);
+    let mut quiet = Instant::now();
     loop {
-        if refreshed.elapsed() >= Duration::from_millis(150) {
-            if !service.refresh(options)? {
+        let interval = poll_interval(quiet.elapsed());
+        if refreshed.elapsed() >= interval {
+            let Some(changed) = service.refresh(options)? else {
                 break;
+            };
+            if changed {
+                quiet = Instant::now();
             }
             refreshed = Instant::now();
         }
         socket.set_read_timeout(Some(
-            Duration::from_millis(150)
+            interval
                 .saturating_sub(refreshed.elapsed())
                 .max(Duration::from_millis(1)),
         ))?;
-        if let Err(error) = service.receive(options, &socket) {
-            rt::log(&format!("Shared input: {error}"));
+        match service.receive(options, &socket) {
+            Ok(true) => quiet = Instant::now(),
+            Ok(false) => {}
+            Err(error) => rt::log(&format!("Shared input: {error}")),
         }
     }
     fs::remove_file(path)?;
@@ -740,6 +776,13 @@ mod tests {
         assert!(!service_arguments(&arguments, "/tmp/second"));
         let monitor = ["agent-stat-tmux", "--socket", "/tmp/first", "monitor"].map(str::to_owned);
         assert!(!service_arguments(&monitor, "/tmp/first"));
+    }
+
+    #[test]
+    fn a_quiet_sidebar_polls_slower_after_two_seconds() {
+        assert_eq!(poll_interval(Duration::ZERO), ACTIVE_INTERVAL);
+        assert_eq!(poll_interval(Duration::from_millis(1_999)), ACTIVE_INTERVAL);
+        assert_eq!(poll_interval(Duration::from_secs(2)), IDLE_INTERVAL);
     }
 
     #[test]
