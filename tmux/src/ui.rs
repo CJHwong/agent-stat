@@ -15,6 +15,7 @@ use crossterm::{
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use std::{
+    collections::HashSet,
     io::{self, Write},
     sync::mpsc::{Receiver, Sender},
     time::Duration,
@@ -50,6 +51,110 @@ impl Drop for Terminal {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropTarget {
+    Row(usize),
+    NewWindow,
+}
+
+#[derive(Clone)]
+struct Drag {
+    source: Entry,
+    // The row under the pointer, even when the drop is refused.
+    hover: Option<DropTarget>,
+    target: Option<DropTarget>,
+    cancelled: bool,
+    window_grip: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Move {
+    Pane { pane: String },
+    Window { window: String },
+    Join { window: String },
+    Break,
+}
+
+enum SelectionAnchor {
+    Pane(String),
+    Window(String),
+}
+
+/// A window row is a header or a single pane window. A child row moves a pane.
+/// A pane can swap inside its window, join another window, or break into a new
+/// window from the `+ New` drop zone.
+fn drop_action(
+    source: &Entry,
+    target: Option<&Entry>,
+    new_window: bool,
+    window_grip: bool,
+    target_full: bool,
+) -> Option<Move> {
+    if new_window {
+        return (source.child && !source.group).then_some(Move::Break);
+    }
+    let target = target?;
+    if source.group {
+        return (source.window != target.window).then(|| Move::Window {
+            window: target.window.clone(),
+        });
+    }
+    if source.child {
+        if source.window != target.window {
+            return (!target_full).then(|| Move::Join {
+                window: target.window.clone(),
+            });
+        }
+        return (!target.group && target.child && source.pane != target.pane).then(|| Move::Pane {
+            pane: target.pane.clone(),
+        });
+    }
+    // A window with one content pane has no child row. Its index is the window
+    // handle and its body is the pane, so both moves stay available.
+    if source.window == target.window {
+        return None;
+    }
+    if window_grip {
+        Some(Move::Window {
+            window: target.window.clone(),
+        })
+    } else if target_full {
+        None
+    } else {
+        Some(Move::Join {
+            window: target.window.clone(),
+        })
+    }
+}
+
+/// Name the move a release would make. With no valid target, name the handle
+/// in use, so the two zones of a single pane row stay visible during a drag.
+fn drag_hint(drag: &Drag, target: Option<&Entry>, target_full: bool) -> String {
+    let new_window = drag.target == Some(DropTarget::NewWindow);
+    let joining = !drag.source.group
+        && !drag.window_grip
+        && target.is_some_and(|target| target.window != drag.source.window);
+    if joining && target_full {
+        return "Four panes max".into();
+    }
+    match drop_action(
+        &drag.source,
+        target,
+        new_window,
+        drag.window_grip,
+        target_full,
+    ) {
+        Some(Move::Window { .. }) => {
+            format!("Reorder to {}", target.map_or(0, |entry| entry.index))
+        }
+        Some(Move::Join { .. }) => format!("Join to {}", target.map_or(0, |entry| entry.index)),
+        Some(Move::Pane { .. }) => "Swap panes".into(),
+        Some(Move::Break) => "Break to new window".into(),
+        None if drag.source.group || drag.window_grip => "Move window".into(),
+        None => "Move pane".into(),
+    }
+}
+
 #[derive(Default)]
 struct View {
     entries: Vec<Entry>,
@@ -61,6 +166,13 @@ struct View {
     error: String,
     live: bool,
     overlay: bool,
+    press: Option<Entry>,
+    press_grip: bool,
+    press_action: Option<&'static str>,
+    drag: Option<Drag>,
+    reordered: bool,
+    navigated: bool,
+    collapsed: HashSet<String>,
 }
 
 impl View {
@@ -77,7 +189,42 @@ impl View {
         self.entries
             .iter()
             .filter(|entry| model::matches(entry, &self.query))
+            .filter(|entry| {
+                !(entry.child && !entry.group && self.collapsed.contains(&entry.window))
+            })
             .collect()
+    }
+
+    /// The entry list is the snapshot at the last refresh. The live check in
+    /// `model::join_pane` guards a race with a native split.
+    fn window_full(&self, window: &str) -> bool {
+        self.entries
+            .iter()
+            .filter(|entry| entry.window == window && !entry.group)
+            .count()
+            >= model::MAX_CONTENT_PANES
+    }
+
+    /// Fold or unfold a multi-pane window. A hidden selected child moves the
+    /// selection to its header.
+    fn toggle_collapse(&mut self, window: &str) {
+        let was_child = self
+            .matches()
+            .get(self.selected)
+            .is_some_and(|entry| entry.child && entry.window == window);
+        let collapsing = !self.collapsed.remove(window);
+        if collapsing {
+            self.collapsed.insert(window.to_owned());
+        }
+        if collapsing && was_child {
+            if let Some(index) = self
+                .matches()
+                .iter()
+                .position(|entry| entry.group && entry.window == window)
+            {
+                self.selected = index;
+            }
+        }
     }
 
     fn move_selection(&mut self, movement: i32) {
@@ -110,22 +257,35 @@ impl View {
             .iter()
             .find(|entry| entry.active && !entry.group)
             .map(|entry| entry.pane.clone());
-        let previous = self
-            .matches()
-            .get(self.selected)
-            .map(|entry| entry.pane.clone());
+        let previous = self.matches().get(self.selected).map(|entry| {
+            if entry.group {
+                SelectionAnchor::Window(entry.window.clone())
+            } else {
+                SelectionAnchor::Pane(entry.pane.clone())
+            }
+        });
         self.entries = entries;
+        let grouped = self
+            .entries
+            .iter()
+            .filter(|entry| entry.group)
+            .map(|entry| entry.window.clone())
+            .collect::<HashSet<_>>();
+        self.collapsed.retain(|window| grouped.contains(window));
         let matches = self.matches();
         let previous = if previous_active != new_active {
-            new_active
+            new_active.map(SelectionAnchor::Pane)
         } else {
             previous
         };
         self.selected = previous
-            .and_then(|pane| {
-                matches
+            .and_then(|anchor| match anchor {
+                SelectionAnchor::Pane(pane) => matches
                     .iter()
-                    .position(|entry| entry.pane == pane && !entry.group)
+                    .position(|entry| entry.pane == pane && !entry.group),
+                SelectionAnchor::Window(window) => matches
+                    .iter()
+                    .position(|entry| entry.group && entry.window == window),
             })
             .unwrap_or_else(|| {
                 matches
@@ -170,6 +330,15 @@ fn styled_line(
     )
 }
 
+fn dot_column(entry: &Entry) -> u16 {
+    PADDING
+        + if entry.child {
+            2
+        } else {
+            entry.index.to_string().len() as u16 + 1
+        }
+}
+
 fn status_color(state: &str, unread: bool) -> Option<u8> {
     match state {
         "working" => Some(78),
@@ -187,6 +356,8 @@ fn draw_entry(
     buffer: &mut Vec<u8>,
     entry: &Entry,
     selected: bool,
+    target: bool,
+    collapsed: bool,
     row: u16,
     width: u16,
 ) -> io::Result<()> {
@@ -195,72 +366,83 @@ fn draw_entry(
         queue!(buffer, SetAttribute(Attribute::Reverse))?;
     }
     if entry.group {
-        return styled_line(
+        styled_line(
             buffer,
             row,
             &format!("{}  {}", entry.index, entry.title),
             width,
             Attribute::Bold,
-        );
-    }
-    let prefix = if entry.child {
-        "    ".into()
-    } else {
-        format!("{}   ", entry.index)
-    };
-    let title = format!(
-        "{prefix}{}{}",
-        if entry.unread { "* " } else { "" },
-        entry.title
-    );
-    let title = clip(&title, width.saturating_sub(PADDING + 1) as usize);
-    queue!(
-        buffer,
-        Print(format!(
-            "{}{}",
-            title,
-            " ".repeat((width.saturating_sub(PADDING + 1) as usize).saturating_sub(title.width()))
-        ))
-    )?;
-    if let Some(color) = status_color(&entry.state, entry.unread) {
+        )?;
         queue!(
             buffer,
-            MoveTo(
-                PADDING
-                    + if entry.child {
-                        2
-                    } else {
-                        entry.index.to_string().len() as u16 + 1
-                    },
-                row
-            )
+            MoveTo(0, row),
+            SetAttribute(Attribute::Bold),
+            Print(if collapsed { "▸" } else { "▾" }),
+            SetAttribute(Attribute::Reset)
         )?;
-        if selected {
-            queue!(
-                buffer,
-                SetForegroundColor(Color::Reset),
-                SetBackgroundColor(Color::AnsiValue(color))
-            )?;
+    } else {
+        let prefix = if entry.child {
+            "    ".into()
         } else {
-            queue!(buffer, SetForegroundColor(Color::AnsiValue(color)))?;
-        }
-        queue!(buffer, Print("●"))?;
-    }
-    styled_line(
-        buffer,
-        row + 1,
-        &format!(
-            "{}{}",
-            " ".repeat(if entry.child {
-                4
+            format!("{}   ", entry.index)
+        };
+        let title = format!(
+            "{prefix}{}{}",
+            if entry.unread { "* " } else { "" },
+            entry.title
+        );
+        let title = clip(&title, width.saturating_sub(PADDING + 1) as usize);
+        queue!(
+            buffer,
+            Print(format!(
+                "{}{}",
+                title,
+                " ".repeat(
+                    (width.saturating_sub(PADDING + 1) as usize).saturating_sub(title.width())
+                )
+            ))
+        )?;
+        if let Some(color) = status_color(&entry.state, entry.unread) {
+            queue!(buffer, MoveTo(dot_column(entry), row))?;
+            if selected {
+                queue!(
+                    buffer,
+                    SetForegroundColor(Color::Reset),
+                    SetBackgroundColor(Color::AnsiValue(color))
+                )?;
             } else {
-                entry.index.to_string().len() + 3
-            }),
-            entry.folder
-        ),
-        width,
-        Attribute::Dim,
-    )
+                queue!(buffer, SetForegroundColor(Color::AnsiValue(color)))?;
+            }
+            queue!(buffer, Print("●"))?;
+        }
+        styled_line(
+            buffer,
+            row + 1,
+            &format!(
+                "{}{}",
+                " ".repeat(if entry.child {
+                    4
+                } else {
+                    entry.index.to_string().len() + 3
+                }),
+                entry.folder
+            ),
+            width,
+            Attribute::Dim,
+        )?;
+    }
+    if target {
+        queue!(
+            buffer,
+            MoveTo(1, row),
+            SetAttribute(Attribute::Bold),
+            SetForegroundColor(Color::White),
+            Print("↕"),
+            ResetColor,
+            SetAttribute(Attribute::Reset)
+        )?;
+    }
+    Ok(())
 }
 
 fn draw(view: &View) -> io::Result<()> {
@@ -287,7 +469,7 @@ impl SharedView {
         frame(&self.0, width, height)
     }
 
-    pub fn input(&mut self, options: &Options, event: Event, size: (u16, u16)) -> io::Result<()> {
+    pub fn input(&mut self, options: &Options, event: Event, size: (u16, u16)) -> io::Result<bool> {
         match event {
             Event::Mouse(event) => {
                 mouse_at(&mut self.0, options, event, size)?;
@@ -297,7 +479,41 @@ impl SharedView {
             }
             _ => {}
         }
-        Ok(())
+        let navigated = std::mem::take(&mut self.0.navigated);
+        Ok(std::mem::take(&mut self.0.reordered) || navigated)
+    }
+
+    pub fn pressed_entry(&self) -> Option<Entry> {
+        self.0.press.clone()
+    }
+
+    /// A press on a row will select it on release. The destination sidebar is
+    /// not on screen yet, so it can show that row now and the window switch
+    /// lands on the right frame instead of the previous window's highlight.
+    pub fn predict(&mut self, entry: &Entry) -> bool {
+        let matches = self.0.matches();
+        let index = matches
+            .iter()
+            .position(|current| !current.group && current.pane == entry.pane)
+            .or_else(|| {
+                matches
+                    .iter()
+                    .position(|current| current.group && current.window == entry.window)
+            });
+        let Some(index) = index else {
+            return false;
+        };
+        if self.0.selected == index {
+            return false;
+        }
+        self.0.selected = index;
+        true
+    }
+
+    pub fn cancel_drag(&mut self) {
+        self.0.press = None;
+        self.0.press_action = None;
+        self.0.drag = None;
     }
 }
 
@@ -322,6 +538,7 @@ fn frame(view: &View, width: u16, height: u16) -> io::Result<Vec<u8>> {
         return Ok(buffer);
     }
     let matches = view.matches();
+    let drop_target = view.drag.as_ref().and_then(|drag| drag.target);
     if view.live {
         styled_line(
             &mut buffer,
@@ -330,6 +547,15 @@ fn frame(view: &View, width: u16, height: u16) -> io::Result<Vec<u8>> {
             width,
             Attribute::Dim,
         )?;
+        if drop_target == Some(DropTarget::NewWindow) {
+            queue!(
+                buffer,
+                MoveTo(PADDING, 0),
+                SetAttribute(Attribute::Reverse),
+                Print("+ New"),
+                SetAttribute(Attribute::Reset)
+            )?;
+        }
     } else {
         let heading = if view.search {
             format!("/ {}", view.query)
@@ -348,7 +574,15 @@ fn frame(view: &View, width: u16, height: u16) -> io::Result<Vec<u8>> {
     let shown = visible(view, height);
     let (above, below) = overflow(&shown, matches.len());
     for (index, entry, row) in shown {
-        draw_entry(&mut buffer, entry, index == view.selected, row, width)?;
+        draw_entry(
+            &mut buffer,
+            entry,
+            index == view.selected,
+            matches!(drop_target, Some(DropTarget::Row(target)) if target == index),
+            view.collapsed.contains(&entry.window),
+            row,
+            width,
+        )?;
     }
     if view.help {
         draw_help(&mut buffer, width, height)?;
@@ -399,17 +633,32 @@ fn frame(view: &View, width: u16, height: u16) -> io::Result<Vec<u8>> {
             width,
             Attribute::Dim,
         )?;
-        styled_line(
-            &mut buffer,
-            height - 1,
-            if view.overlay {
-                "Esc: Close overlay"
-            } else {
-                "Shortcuts  Ctrl+b ?"
-            },
-            width,
-            Attribute::Dim,
-        )?;
+        let hint = view
+            .drag
+            .as_ref()
+            .filter(|drag| !drag.cancelled)
+            .map(|drag| {
+                let target = match drag.hover {
+                    Some(DropTarget::Row(index)) => matches.get(index).copied(),
+                    _ => None,
+                };
+                let full = target.is_some_and(|entry| view.window_full(&entry.window));
+                drag_hint(drag, target, full)
+            });
+        match hint {
+            Some(hint) => styled_line(&mut buffer, height - 1, &hint, width, Attribute::Bold)?,
+            None => styled_line(
+                &mut buffer,
+                height - 1,
+                if view.overlay {
+                    "Esc: Close overlay"
+                } else {
+                    "Shortcuts  Ctrl+b ?"
+                },
+                width,
+                Attribute::Dim,
+            )?,
+        }
     } else {
         line(&mut buffer, height - 2, &view.error, width)?;
         line(
@@ -490,6 +739,24 @@ fn invoke(options: &Options, action: &str, entry: Option<&Entry>) -> io::Result<
     )
 }
 
+/// A folded window keeps one blank row below its header, so the next window
+/// does not sit against it.
+fn row_height(view: &View, entry: &Entry) -> u16 {
+    match (entry.group, view.collapsed.contains(&entry.window)) {
+        (true, true) => 2,
+        (true, false) => 1,
+        (false, _) => 3,
+    }
+}
+
+fn hit_height(view: &View, entry: &Entry) -> u16 {
+    match (entry.group, view.collapsed.contains(&entry.window)) {
+        (true, true) => 2,
+        (true, false) => 1,
+        (false, _) => 2,
+    }
+}
+
 fn visible(view: &View, height: u16) -> Vec<(usize, &Entry, u16)> {
     let entries = view.matches();
     let limit = height.saturating_sub(if view.live {
@@ -501,16 +768,16 @@ fn visible(view: &View, height: u16) -> Vec<(usize, &Entry, u16)> {
     let mut offset = view.selected.min(entries.len().saturating_sub(1));
     let mut used = entries
         .get(offset)
-        .map(|entry| if entry.group { 1 } else { 3 })
+        .map(|entry| row_height(view, entry))
         .unwrap_or(0);
-    while offset > 0 && used + if entries[offset - 1].group { 1 } else { 3 } <= capacity {
+    while offset > 0 && used + row_height(view, entries[offset - 1]) <= capacity {
         offset -= 1;
-        used += if entries[offset].group { 1 } else { 3 };
+        used += row_height(view, entries[offset]);
     }
     let mut row = view.list_start();
     let mut result = Vec::new();
     for (index, entry) in entries.into_iter().enumerate().skip(offset) {
-        let height = if entry.group { 1 } else { 3 };
+        let height = row_height(view, entry);
         if row + height > limit {
             break;
         }
@@ -537,45 +804,17 @@ fn mouse_at(
     event: event::MouseEvent,
     (width, height): (u16, u16),
 ) -> io::Result<bool> {
-    // Tmux can forward repeated clicks as releases. Activate each left click once.
+    if view.live {
+        return live_mouse(view, options, event, (width, height));
+    }
+    // A standalone view gets real terminal events. The press selects nothing and
+    // the release selects, matching the shared sidebar.
     let mut event = event;
     if event.kind == MouseEventKind::Down(MouseButton::Left) {
         return Ok(false);
     }
     if event.kind == MouseEventKind::Up(MouseButton::Left) {
         event.kind = MouseEventKind::Down(MouseButton::Left);
-    }
-    let active = view
-        .entries
-        .iter()
-        .find(|entry| entry.active && !entry.group);
-    let column = event.column.saturating_sub(PADDING);
-    if view.live && matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
-        let action = if width < 7 {
-            Some("expand")
-        } else if event.row == 0 {
-            Some(if column < 7 {
-                "new"
-            } else if column < 14 {
-                "split"
-            } else {
-                "rename"
-            })
-        } else if view.can_recover() && event.row == height - 4 {
-            Some("recover")
-        } else if event.row == height - 3 {
-            Some("search")
-        } else if event.row == height - 2 {
-            Some("menu")
-        } else if event.row == height - 1 && !view.overlay {
-            Some("keys")
-        } else {
-            None
-        };
-        if let Some(action) = action {
-            invoke(options, action, active)?;
-            return Ok(false);
-        }
     }
     match event.kind {
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
@@ -584,30 +823,14 @@ fn mouse_at(
             } else {
                 -1
             });
-            if view.live {
-                return choose(view, options);
-            }
         }
-        MouseEventKind::Down(button)
-            if event.row >= view.list_start()
-                && event.row < height.saturating_sub(if view.live { 4 } else { 2 }) =>
-        {
-            if let Some((index, _, _)) =
-                visible(view, height).into_iter().find(|(_, entry, row)| {
-                    event.row >= *row && event.row < *row + if entry.group { 1 } else { 2 }
-                })
-            {
-                view.selected = index;
-            } else {
+        MouseEventKind::Down(button) => {
+            let Some(index) = list_row_index(view, event.row, height) else {
                 return Ok(false);
-            }
+            };
+            view.selected = index;
             if button == MouseButton::Right {
-                if view.live {
-                    invoke(options, "menu", view.matches().get(view.selected).copied())?;
-                } else {
-                    view.details = true;
-                }
-                return Ok(false);
+                view.details = true;
             }
             if button == MouseButton::Left {
                 return choose(view, options);
@@ -618,9 +841,349 @@ fn mouse_at(
     Ok(false)
 }
 
+fn live_mouse(
+    view: &mut View,
+    options: &Options,
+    event: event::MouseEvent,
+    (width, height): (u16, u16),
+) -> io::Result<bool> {
+    match event.kind {
+        MouseEventKind::Drag(MouseButton::Left) => drag_motion(view, event, height),
+        MouseEventKind::Up(MouseButton::Left) if view.drag.is_some() => {
+            drag_drop(view, options, event, height)
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if let Some(action) = view.press_action.take() {
+                let active = view
+                    .entries
+                    .iter()
+                    .find(|entry| entry.active && !entry.group);
+                invoke(options, action, active)?;
+                return Ok(false);
+            }
+            let Some(pressed) = view.press.take() else {
+                return Ok(false);
+            };
+            model::select(&options.socket, &pressed)?;
+            view.navigated = true;
+            Ok(false)
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            live_press(view, options, event, (width, height))
+        }
+        MouseEventKind::Down(MouseButton::Right) => live_menu(view, options, event, height),
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+            view.move_selection(if event.kind == MouseEventKind::ScrollDown {
+                1
+            } else {
+                -1
+            });
+            choose(view, options)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn live_press(
+    view: &mut View,
+    options: &Options,
+    event: event::MouseEvent,
+    (width, height): (u16, u16),
+) -> io::Result<bool> {
+    view.press = None;
+    view.press_grip = false;
+    view.press_action = None;
+    if let Some(window) = collapse_target(view, event.row, event.column, height) {
+        view.toggle_collapse(&window);
+        return Ok(false);
+    }
+    if let Some(index) = ack_target(view, event.row, event.column, height) {
+        let entry = view.matches().get(index).copied().cloned();
+        if let Some(entry) = entry {
+            model::ack(&options.socket, &entry)?;
+            if let Some(current) = view
+                .entries
+                .iter_mut()
+                .find(|current| current.pane == entry.pane && !current.group)
+            {
+                current.unread = false;
+                if current.state == "done" {
+                    current.state = "idle".into();
+                }
+            }
+            return Ok(false);
+        }
+    }
+    let active = view
+        .entries
+        .iter()
+        .find(|entry| entry.active && !entry.group);
+    let column = event.column.saturating_sub(PADDING);
+    let action = if width < 7 {
+        Some("expand")
+    } else if event.row == 0 {
+        Some(if column < 7 {
+            "new"
+        } else if column < 14 {
+            "split"
+        } else {
+            "rename"
+        })
+    } else if view.can_recover() && event.row == height - 4 {
+        Some("recover")
+    } else if event.row == height - 3 {
+        Some("search")
+    } else if event.row == height - 2 {
+        Some("menu")
+    } else if event.row == height - 1 && !view.overlay {
+        Some("keys")
+    } else {
+        None
+    };
+    if let Some(action) = action {
+        if view.overlay {
+            // A floating overlay gets no release, so it acts on the press.
+            invoke(options, action, active)?;
+        } else {
+            view.press_action = Some(action);
+        }
+        return Ok(false);
+    }
+    if view.overlay {
+        // A floating overlay gets no release, so it selects on the press.
+        let chosen = list_row_index(view, event.row, height).and_then(|index| {
+            view.matches()
+                .get(index)
+                .copied()
+                .cloned()
+                .map(|entry| (index, entry))
+        });
+        if let Some((index, entry)) = chosen {
+            view.selected = index;
+            model::select(&options.socket, &entry)?;
+            view.navigated = true;
+        }
+        return Ok(false);
+    }
+    let pressed = list_row_index(view, event.row, height).and_then(|index| {
+        view.matches()
+            .get(index)
+            .copied()
+            .map(|entry| (index, entry.clone()))
+    });
+    if let Some((index, entry)) = pressed {
+        view.selected = index;
+        view.press_grip = !entry.child
+            && (entry.group || usize::from(event.column) < entry.index.to_string().len() + 3);
+        view.press = Some(entry);
+    }
+    Ok(false)
+}
+
+fn live_menu(
+    view: &mut View,
+    options: &Options,
+    event: event::MouseEvent,
+    height: u16,
+) -> io::Result<bool> {
+    if view.drag.is_some() {
+        return Ok(false);
+    }
+    view.press = None;
+    view.press_grip = false;
+    view.press_action = None;
+    if let Some(index) = list_row_index(view, event.row, height) {
+        view.selected = index;
+        invoke(options, "menu", view.matches().get(index).copied())?;
+    }
+    Ok(false)
+}
+
+fn drag_motion(view: &mut View, event: event::MouseEvent, height: u16) -> io::Result<bool> {
+    if view.overlay {
+        return Ok(false);
+    }
+    view.press_action = None;
+    if view.drag.is_none() {
+        let Some(source) = view.press.take() else {
+            return Ok(false);
+        };
+        view.drag = Some(Drag {
+            source,
+            hover: None,
+            target: None,
+            cancelled: false,
+            window_grip: view.press_grip,
+        });
+    }
+    update_drag_target(view, event.row, event.column, height);
+    Ok(false)
+}
+
+fn update_drag_target(view: &mut View, row: u16, column: u16, height: u16) {
+    let (source, window_grip) = match view.drag.as_ref() {
+        Some(drag) if !drag.cancelled => (drag.source.clone(), drag.window_grip),
+        _ => return,
+    };
+    let target = drop_target(view, row, column, height);
+    let valid = match target {
+        Some(DropTarget::NewWindow) => {
+            drop_action(&source, None, true, window_grip, false).is_some()
+        }
+        Some(DropTarget::Row(index)) => view.matches().get(index).copied().is_some_and(|target| {
+            drop_action(
+                &source,
+                Some(target),
+                false,
+                window_grip,
+                view.window_full(&target.window),
+            )
+            .is_some()
+        }),
+        None => false,
+    };
+    if let Some(drag) = view.drag.as_mut() {
+        drag.hover = target;
+        drag.target = target.filter(|_| valid);
+    }
+}
+
+fn drag_drop(
+    view: &mut View,
+    options: &Options,
+    event: event::MouseEvent,
+    height: u16,
+) -> io::Result<bool> {
+    let Some(drag) = view.drag.take() else {
+        return Ok(false);
+    };
+    view.press = None;
+    if drag.cancelled {
+        return Ok(false);
+    }
+    let action = match drop_target(view, event.row, event.column, height) {
+        Some(DropTarget::NewWindow) => {
+            drop_action(&drag.source, None, true, drag.window_grip, false)
+        }
+        Some(DropTarget::Row(index)) => {
+            let matches = view.matches();
+            matches.get(index).copied().and_then(|target| {
+                drop_action(
+                    &drag.source,
+                    Some(target),
+                    false,
+                    drag.window_grip,
+                    view.window_full(&target.window),
+                )
+            })
+        }
+        None => None,
+    };
+    let Some(action) = action else {
+        // A press that never produced a drop still selects its row.
+        model::select(&options.socket, &drag.source)?;
+        view.navigated = true;
+        return Ok(false);
+    };
+    match action {
+        Move::Pane { pane } => {
+            model::swap_pane(&options.socket, &drag.source.pane, &pane)?;
+        }
+        Move::Window { window } => {
+            model::swap_window(&options.socket, &drag.source.window, &window)?;
+        }
+        Move::Join { window } => {
+            view.collapsed.remove(&window);
+            model::join_pane(&options.socket, &drag.source.pane, &window)?;
+            prepare_empty_source(options, &drag.source.window);
+        }
+        Move::Break => {
+            let window = model::break_pane(&options.socket, &drag.source.pane)?;
+            prepare_broken_window(options, &drag.source.pane, &window);
+        }
+    }
+    view.reordered = true;
+    Ok(false)
+}
+
+/// A join can take a window's only content pane, and that window then holds
+/// only its sidebar. Close it with the normal ensure pass instead of leaving a
+/// rail-only window until some later hook runs.
+fn prepare_empty_source(options: &Options, window: &str) {
+    if !model::content_panes(&options.socket, window).is_ok_and(|count| count == 0) {
+        return;
+    }
+    let options = options.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = crate::actions::with_entry(&options, "ensure", None, None) {
+            crate::runtime::log(&format!("Sidebar join: {error}"));
+        }
+    });
+}
+
+/// A broken pane lands in a window with no sidebar, because `break-pane`
+/// fires no new-window hook. Create the rail first, then focus the pane, so
+/// the window never paints without it and the drop lands on the dragged pane.
+fn prepare_broken_window(options: &Options, pane: &str, window: &str) {
+    let options = options.clone();
+    let pane = pane.to_owned();
+    let window = window.to_owned();
+    std::thread::spawn(move || {
+        let result = (|| {
+            crate::actions::with_entry(&options, "ensure", None, None)?;
+            model::focus_pane(&options.socket, &pane, &window)
+        })();
+        if let Err(error) = result {
+            crate::runtime::log(&format!("Sidebar break: {error}"));
+        }
+    });
+}
+
+fn drop_target(view: &View, row: u16, column: u16, height: u16) -> Option<DropTarget> {
+    if row == 0 && column.saturating_sub(PADDING) < 7 {
+        return Some(DropTarget::NewWindow);
+    }
+    list_row_index(view, row, height).map(DropTarget::Row)
+}
+
+fn list_row_index(view: &View, row: u16, height: u16) -> Option<usize> {
+    if row < view.list_start() || row >= height.saturating_sub(if view.live { 4 } else { 2 }) {
+        return None;
+    }
+    visible(view, height)
+        .into_iter()
+        .find(|(_, entry, top)| row >= *top && row < *top + hit_height(view, entry))
+        .map(|(index, _, _)| index)
+}
+
+fn collapse_target(view: &View, row: u16, column: u16, height: u16) -> Option<String> {
+    if !view.live || column >= PADDING {
+        return None;
+    }
+    let index = list_row_index(view, row, height)?;
+    let entries = view.matches();
+    let entry = entries.get(index)?;
+    entry.group.then(|| entry.window.clone())
+}
+
+fn ack_target(view: &View, row: u16, column: u16, height: u16) -> Option<usize> {
+    if !view.live {
+        return None;
+    }
+    let index = list_row_index(view, row, height)?;
+    let entries = view.matches();
+    let entry = entries.get(index)?;
+    if entry.group || !entry.unread || status_color(&entry.state, entry.unread).is_none() {
+        return None;
+    }
+    (column.abs_diff(dot_column(entry)) <= 1).then_some(index)
+}
+
 fn choose(view: &mut View, options: &Options) -> io::Result<bool> {
-    if let Some(entry) = view.matches().get(view.selected) {
-        model::select(&options.socket, entry)?;
+    let entry = view.matches().get(view.selected).copied().cloned();
+    if let Some(entry) = entry {
+        model::select(&options.socket, &entry)?;
+        view.navigated = true;
         return Ok(options.action == "search-ui" || options.action == "overlay");
     }
     Ok(false)
@@ -632,22 +1195,34 @@ fn key(view: &mut View, options: &Options, key: event::KeyEvent) -> io::Result<b
     }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') if view.overlay => {
-            if let Some(entry) = view
+            let entry = view
                 .entries
                 .iter()
                 .find(|entry| entry.active && !entry.group)
-            {
-                model::select(&options.socket, entry)?;
+                .cloned();
+            if let Some(entry) = entry {
+                model::select(&options.socket, &entry)?;
+                view.navigated = true;
             }
             return Ok(true);
         }
+        KeyCode::Esc if view.drag.is_some() => {
+            if let Some(drag) = view.drag.as_mut() {
+                drag.cancelled = true;
+                drag.target = None;
+            }
+            view.press = None;
+            view.press_action = None;
+        }
         KeyCode::Esc if view.live => {
-            if let Some(entry) = view
+            let entry = view
                 .entries
                 .iter()
                 .find(|entry| entry.active && !entry.group)
-            {
-                model::select(&options.socket, entry)?;
+                .cloned();
+            if let Some(entry) = entry {
+                model::select(&options.socket, &entry)?;
+                view.navigated = true;
             }
         }
         KeyCode::Esc => return Ok(true),
@@ -749,16 +1324,32 @@ pub fn run(
             }
         }
         if event::poll(Duration::from_millis(10))? {
-            let outcome = match event::read()? {
-                Event::Key(event) if matches!(event.code, KeyCode::F(12) | KeyCode::F(24)) => {
-                    if wake.send(()).is_err() {
-                        return Err(io::Error::other("Sidebar refresh worker exited"));
-                    }
-                    Ok(false)
+            let input = event::read()?;
+            // A mouse event forwarded by tmux can split after its leading
+            // Escape. The rest of the SGR sequence follows at once, so a real
+            // Escape is the only one that has no input behind it.
+            let fragment = options.action == "overlay"
+                && matches!(&input, Event::Key(key) if key.code == KeyCode::Esc)
+                && event::poll(Duration::from_millis(10))?;
+            if fragment {
+                while event::poll(Duration::ZERO)? {
+                    let _ = event::read()?;
                 }
-                Event::Key(event) => key(&mut view, options, event),
-                Event::Mouse(event) => mouse(&mut view, options, event),
-                _ => Ok(false),
+            }
+            let outcome = if fragment {
+                Ok(false)
+            } else {
+                match input {
+                    Event::Key(event) if matches!(event.code, KeyCode::F(12) | KeyCode::F(24)) => {
+                        if wake.send(()).is_err() {
+                            return Err(io::Error::other("Sidebar refresh worker exited"));
+                        }
+                        Ok(false)
+                    }
+                    Event::Key(event) => key(&mut view, options, event),
+                    Event::Mouse(event) => mouse(&mut view, options, event),
+                    _ => Ok(false),
+                }
             };
             let exit = match outcome {
                 Ok(exit) => exit,
@@ -978,6 +1569,39 @@ mod tests {
         assert_eq!(overflow(&visible(&view, 17), 0), (false, false));
     }
     #[test]
+    fn a_folded_group_keeps_a_blank_row_before_the_next_window() {
+        let group = Entry {
+            window: "@0".into(),
+            pane: "%0".into(),
+            group: true,
+            ..Entry::default()
+        };
+        let child = Entry {
+            window: "@0".into(),
+            pane: "%1".into(),
+            child: true,
+            ..Entry::default()
+        };
+        let other = Entry {
+            window: "@1".into(),
+            pane: "%2".into(),
+            ..Entry::default()
+        };
+        let mut view = View {
+            entries: vec![group, child, other],
+            ..View::default()
+        };
+        view.collapsed.insert("@0".into());
+        let rows = visible(&view, 40)
+            .into_iter()
+            .map(|(_, entry, row)| (entry.pane.clone(), row))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, vec![("%0".into(), 3), ("%2".into(), 5)]);
+        assert_eq!(list_row_index(&view, 3, 40), Some(0));
+        assert_eq!(list_row_index(&view, 4, 40), Some(0));
+        assert_eq!(list_row_index(&view, 5, 40), Some(1));
+    }
+    #[test]
     fn sidebar_selection_waits_for_the_next_content_window() {
         let first = Entry {
             window: "@0".into(),
@@ -1043,5 +1667,364 @@ mod tests {
         assert_eq!(status_color("idle", false), Some(75));
         assert_eq!(status_color("waiting", true), Some(203));
         assert_eq!(status_color("waiting", false), Some(75));
+    }
+
+    fn row(index: u32, window: &str, pane: &str, group: bool, child: bool) -> Entry {
+        Entry {
+            index,
+            window: window.into(),
+            pane: pane.into(),
+            group,
+            child,
+            ..Entry::default()
+        }
+    }
+
+    #[test]
+    fn window_rows_swap_or_join_by_grip() {
+        let header = row(0, "@0", "%0", true, false);
+        let single = row(1, "@1", "%1", false, false);
+        let other = row(2, "@2", "%2", false, false);
+        assert_eq!(
+            drop_action(&header, Some(&other), false, false, false),
+            Some(Move::Window {
+                window: "@2".into()
+            })
+        );
+        assert_eq!(
+            drop_action(&single, Some(&header), false, true, false),
+            Some(Move::Window {
+                window: "@0".into()
+            })
+        );
+        assert_eq!(
+            drop_action(&single, Some(&header), false, false, false),
+            Some(Move::Join {
+                window: "@0".into()
+            })
+        );
+        assert_eq!(
+            drop_action(&single, Some(&single), false, false, false),
+            None
+        );
+        assert_eq!(drop_action(&single, None, true, false, false), None);
+        // A full target refuses the join but keeps the window handle usable.
+        assert_eq!(drop_action(&single, Some(&other), false, false, true), None);
+        assert_eq!(
+            drop_action(&single, Some(&other), false, true, true),
+            Some(Move::Window {
+                window: "@2".into()
+            })
+        );
+        assert_eq!(
+            drop_action(&header, Some(&other), false, false, true),
+            Some(Move::Window {
+                window: "@2".into()
+            })
+        );
+    }
+
+    #[test]
+    fn drag_hint_names_the_pending_move() {
+        let header = row(0, "@0", "%0", true, false);
+        let single = row(1, "@1", "%1", false, false);
+        let other = row(2, "@2", "%2", false, false);
+        let pane = row(0, "@0", "%3", false, true);
+        let sibling = row(0, "@0", "%4", false, true);
+        let foreign = row(2, "@2", "%5", false, true);
+        let drag = |source: &Entry, target: Option<DropTarget>, window_grip: bool| Drag {
+            source: source.clone(),
+            hover: target,
+            target,
+            cancelled: false,
+            window_grip,
+        };
+        assert_eq!(
+            drag_hint(&drag(&header, None, false), None, false),
+            "Move window"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&header, Some(DropTarget::Row(0)), false),
+                Some(&other),
+                false
+            ),
+            "Reorder to 2"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&single, Some(DropTarget::Row(0)), true),
+                Some(&other),
+                false
+            ),
+            "Reorder to 2"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&single, Some(DropTarget::Row(0)), false),
+                Some(&other),
+                false
+            ),
+            "Join to 2"
+        );
+        assert_eq!(
+            drag_hint(&drag(&single, None, false), None, false),
+            "Move pane"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&pane, Some(DropTarget::Row(0)), false),
+                Some(&sibling),
+                false
+            ),
+            "Swap panes"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&pane, Some(DropTarget::Row(0)), false),
+                Some(&foreign),
+                false
+            ),
+            "Join to 2"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&pane, Some(DropTarget::NewWindow), false),
+                None,
+                false
+            ),
+            "Break to new window"
+        );
+        assert_eq!(
+            drag_hint(&drag(&pane, None, false), None, false),
+            "Move pane"
+        );
+        // A full target refuses the join with a named reason, but the window
+        // handle still reorders.
+        assert_eq!(
+            drag_hint(
+                &drag(&pane, Some(DropTarget::Row(0)), false),
+                Some(&foreign),
+                true
+            ),
+            "Four panes max"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&single, Some(DropTarget::Row(0)), false),
+                Some(&other),
+                true
+            ),
+            "Four panes max"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&single, Some(DropTarget::Row(0)), true),
+                Some(&other),
+                true
+            ),
+            "Reorder to 2"
+        );
+        assert_eq!(
+            drag_hint(
+                &drag(&header, Some(DropTarget::Row(0)), false),
+                Some(&other),
+                true
+            ),
+            "Reorder to 2"
+        );
+    }
+
+    #[test]
+    fn a_window_is_full_at_four_content_panes() {
+        let header = row(0, "@0", "%0", true, true);
+        let child = |pane: &str| row(0, "@0", pane, false, true);
+        let single = row(1, "@1", "%9", false, false);
+        let mut view = View {
+            entries: vec![header, child("%1"), child("%2"), child("%3"), single],
+            ..View::default()
+        };
+        assert!(!view.window_full("@0"));
+        assert!(!view.window_full("@1"));
+        view.entries.push(child("%4"));
+        assert!(view.window_full("@0"));
+        assert!(!view.window_full("@1"));
+    }
+
+    #[test]
+    fn pane_rows_swap_join_and_break() {
+        let pane = row(0, "@0", "%0", false, true);
+        let sibling = row(0, "@0", "%1", false, true);
+        let foreign = row(1, "@1", "%2", false, true);
+        let header = row(0, "@0", "%0", true, false);
+        assert_eq!(
+            drop_action(&pane, Some(&sibling), false, false, false),
+            Some(Move::Pane { pane: "%1".into() })
+        );
+        assert_eq!(
+            drop_action(&pane, Some(&foreign), false, false, false),
+            Some(Move::Join {
+                window: "@1".into()
+            })
+        );
+        assert_eq!(drop_action(&pane, Some(&header), false, false, false), None);
+        assert_eq!(drop_action(&pane, Some(&pane), false, false, false), None);
+        assert_eq!(
+            drop_action(&pane, None, true, false, false),
+            Some(Move::Break)
+        );
+        // A join into a full window is refused. Break and window moves stay.
+        assert_eq!(drop_action(&pane, Some(&foreign), false, false, true), None);
+        assert_eq!(
+            drop_action(&pane, None, true, false, true),
+            Some(Move::Break)
+        );
+        // A group header inherits child=true; it is still a window row.
+        let grouped = row(0, "@0", "%0", true, true);
+        assert_eq!(drop_action(&grouped, None, true, false, false), None);
+        assert_eq!(
+            drop_action(&grouped, Some(&foreign), false, false, true),
+            Some(Move::Window {
+                window: "@1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn the_new_window_drop_zone_is_the_new_cell() {
+        let first = row(0, "@0", "%0", false, false);
+        let view = View {
+            live: true,
+            entries: vec![first],
+            ..View::default()
+        };
+        assert_eq!(drop_target(&view, 0, 4, 40), Some(DropTarget::NewWindow));
+        assert_eq!(drop_target(&view, 0, 12, 40), None);
+        assert_eq!(drop_target(&view, 2, 4, 40), Some(DropTarget::Row(0)));
+    }
+
+    #[test]
+    fn drag_tracks_a_valid_target_and_escape_cancels() {
+        let first = row(0, "@0", "%0", false, true);
+        let second = row(0, "@0", "%1", false, true);
+        let mut view = View {
+            live: true,
+            entries: vec![first.clone(), second],
+            selected: 0,
+            press: Some(first),
+            ..View::default()
+        };
+        let event = event::MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(!mouse_at(&mut view, &Options::default(), event, (28, 40)).unwrap());
+        assert_eq!(
+            view.drag.as_ref().and_then(|drag| drag.target),
+            Some(DropTarget::Row(1))
+        );
+        let escape = event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!key(&mut view, &Options::default(), escape).unwrap());
+        let drag = view.drag.as_ref().unwrap();
+        assert!(drag.cancelled);
+        assert_eq!(drag.target, None);
+    }
+
+    #[test]
+    fn a_window_header_stays_selected_after_its_window_moves() {
+        let first = Entry {
+            active: true,
+            ..row(0, "@0", "%0", false, true)
+        };
+        let second = row(0, "@0", "%1", false, true);
+        let other = row(1, "@1", "%2", false, false);
+        let mut view = View {
+            live: true,
+            ..View::default()
+        };
+        view.update(vec![first.clone(), second.clone(), other.clone()]);
+        assert!(view.entries[0].group);
+        view.selected = 0;
+        let moved_other = Entry { index: 0, ..other };
+        let moved_header = Entry {
+            index: 1,
+            ..view.entries[0].clone()
+        };
+        let moved_first = Entry { index: 1, ..first };
+        let moved_second = Entry { index: 1, ..second };
+        assert!(view.update(vec![moved_other, moved_header, moved_first, moved_second]));
+        assert!(view.matches()[view.selected].group);
+        assert_eq!(view.matches()[view.selected].window, "@0");
+    }
+
+    #[test]
+    fn collapsing_a_window_hides_its_panes_and_selects_the_header() {
+        let first = Entry {
+            active: true,
+            ..row(0, "@0", "%0", false, true)
+        };
+        let second = row(0, "@0", "%1", false, true);
+        let other = row(1, "@1", "%2", false, false);
+        let mut view = View {
+            live: true,
+            ..View::default()
+        };
+        view.update(vec![first, second, other]);
+        assert_eq!(view.matches().len(), 4);
+        assert_eq!(view.selected, 1);
+        view.toggle_collapse("@0");
+        assert_eq!(view.matches().len(), 2);
+        assert!(view.matches()[view.selected].group);
+        assert_eq!(view.matches()[view.selected].window, "@0");
+        view.toggle_collapse("@0");
+        assert_eq!(view.matches().len(), 4);
+    }
+
+    #[test]
+    fn the_chevron_zone_is_only_the_left_gutter_of_a_group_row() {
+        let first = Entry {
+            active: true,
+            ..row(0, "@0", "%0", false, true)
+        };
+        let second = row(0, "@0", "%1", false, true);
+        let mut view = View {
+            live: true,
+            ..View::default()
+        };
+        view.update(vec![first, second]);
+        assert_eq!(collapse_target(&view, 2, 0, 40).as_deref(), Some("@0"));
+        assert_eq!(collapse_target(&view, 2, 1, 40).as_deref(), Some("@0"));
+        assert_eq!(collapse_target(&view, 2, 2, 40), None);
+        assert_eq!(collapse_target(&view, 3, 0, 40), None);
+        assert_eq!(collapse_target(&view, 0, 0, 40), None);
+    }
+
+    #[test]
+    fn the_status_dot_zone_acknowledges_only_an_unread_row() {
+        let mut entry = row(0, "@0", "%0", false, false);
+        entry.state = "done".into();
+        entry.unread = true;
+        entry.attention = "42".into();
+        let view = View {
+            live: true,
+            entries: vec![entry.clone()],
+            ..View::default()
+        };
+        assert_eq!(dot_column(&view.entries[0]), 4);
+        assert_eq!(ack_target(&view, 2, 4, 40), Some(0));
+        assert_eq!(ack_target(&view, 2, 3, 40), Some(0));
+        assert_eq!(ack_target(&view, 2, 5, 40), Some(0));
+        assert_eq!(ack_target(&view, 2, 2, 40), None);
+        assert_eq!(ack_target(&view, 2, 6, 40), None);
+        let mut read = entry;
+        read.unread = false;
+        let view = View {
+            live: true,
+            entries: vec![read],
+            ..View::default()
+        };
+        assert_eq!(ack_target(&view, 2, 4, 40), None);
     }
 }

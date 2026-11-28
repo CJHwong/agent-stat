@@ -268,7 +268,7 @@ impl Sidebar {
         options: &Options,
         request: shared_input::Request,
         event: Event,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let mut target = options.clone();
         target.session = self.pane.session.clone();
         target.owner_window = self.pane.window.clone();
@@ -278,8 +278,25 @@ impl Sidebar {
         let dimensions = self.input_dimensions(&target, &request.input)?;
         self.pane.width = dimensions.0;
         self.pane.height = dimensions.1;
-        self.view.input(&target, event, dimensions)?;
-        self.draw(options)
+        let refresh = self.view.input(&target, event, dimensions)?;
+        // A reorder or a selection changes what every rail must paint. The
+        // service refreshes at once, so this frame does not show the old state.
+        if !refresh {
+            self.draw(options)?;
+        }
+        Ok(refresh)
+    }
+
+    fn cancel_drag(&mut self) {
+        self.view.cancel_drag();
+    }
+
+    fn pressed_entry(&self) -> Option<model::Entry> {
+        self.view.pressed_entry()
+    }
+
+    fn predict(&mut self, entry: &model::Entry) -> bool {
+        self.view.predict(entry)
     }
 }
 
@@ -317,6 +334,10 @@ struct Service {
     sidebars: HashMap<String, Sidebar>,
     entries: HashMap<String, Arc<Vec<model::Entry>>>,
     wheel: WheelRepeat,
+    /// The sidebar that owns the drag in progress. A release can land on a
+    /// content pane, so the release event names a different pane.
+    drag_pane: Option<String>,
+    refresh_now: bool,
 }
 
 fn reuse_rows(
@@ -406,12 +427,84 @@ impl Service {
         true
     }
 
+    /// A press in one window selects its row on release. Paint that coming
+    /// selection on the destination rail now: the destination window is not
+    /// visible yet, so the switch lands on the right frame instead of flashing
+    /// the previous window's highlighted row.
+    fn predict(&mut self, options: &Options, entry: &model::Entry) -> io::Result<()> {
+        for sidebar in self
+            .sidebars
+            .values_mut()
+            .filter(|sidebar| sidebar.pane.window == entry.window)
+        {
+            if sidebar.predict(entry) {
+                sidebar.draw(options)?;
+            }
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, options: &Options, socket: &UnixDatagram) -> io::Result<bool> {
         let mut buffer = [0u8; 4096];
         match socket.recv(&mut buffer) {
             Ok(length) => {
                 let request: shared_input::Request = serde_json::from_slice(&buffer[..length])?;
+                // The second press arrives as SecondClick1Pane, so this event
+                // would only repeat the click that already completed.
+                if request.input == "mouse-double" {
+                    return Ok(false);
+                }
+                if request.input == "Escape" {
+                    if let Some(pane) = self.drag_pane.take() {
+                        if let Some(sidebar) = self.sidebars.get_mut(&pane) {
+                            sidebar.cancel_drag();
+                            sidebar.draw(options)?;
+                            if let Err(error) = model::tmux(
+                                &options.socket,
+                                &["set-option", "-s", "@sidebar_dragging", "0"],
+                            ) {
+                                rt::log(&format!("Sidebar drag flag: {error}"));
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
                 let event = shared_input::event(&request.input)?;
+                if request.input.starts_with("mouse-drag:") {
+                    if !self.sidebars.contains_key(&request.pane) {
+                        return Ok(false);
+                    }
+                    self.drag_pane = Some(request.pane.clone());
+                    let Some(sidebar) = self.sidebars.get_mut(&request.pane) else {
+                        return Ok(false);
+                    };
+                    sidebar.input(options, request, event)?;
+                    return Ok(true);
+                }
+                if request.input.starts_with("mouse-drag-end:") {
+                    // A drag that never crossed a row sends no drag event, so it has
+                    // no owner. A release over its own sidebar still completes the
+                    // press as a click.
+                    let pane = self.drag_pane.take().or_else(|| {
+                        self.sidebars
+                            .contains_key(&request.pane)
+                            .then(|| request.pane.clone())
+                    });
+                    let Some(pane) = pane else {
+                        return Ok(false);
+                    };
+                    let Some(sidebar) = self.sidebars.get_mut(&pane) else {
+                        return Ok(false);
+                    };
+                    if request.pane == pane {
+                        let refresh = sidebar.input(options, request, event)?;
+                        self.refresh_now |= refresh;
+                    } else {
+                        sidebar.cancel_drag();
+                        sidebar.draw(options)?;
+                    }
+                    return Ok(true);
+                }
                 let Some(sidebar) = self.sidebars.get_mut(&request.pane) else {
                     return Ok(false);
                 };
@@ -421,7 +514,13 @@ impl Service {
                 {
                     return Ok(false);
                 }
-                sidebar.input(options, request, event)?;
+                let press = request.input.starts_with("mouse-left:");
+                let refresh = sidebar.input(options, request, event)?;
+                let entry = if press { sidebar.pressed_entry() } else { None };
+                self.refresh_now |= refresh;
+                if let Some(entry) = entry {
+                    self.predict(options, &entry)?;
+                }
                 Ok(true)
             }
             Err(error)
@@ -436,6 +535,10 @@ impl Service {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn take_refresh_now(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_now)
     }
 }
 
@@ -541,6 +644,8 @@ pub fn run(options: &Options) -> io::Result<()> {
         sidebars: HashMap::new(),
         entries: HashMap::new(),
         wheel: WheelRepeat::default(),
+        drag_pane: None,
+        refresh_now: false,
     };
     let mut refreshed = Instant::now() - Duration::from_secs(1);
     let mut quiet = Instant::now();
@@ -578,6 +683,17 @@ pub fn run(options: &Options) -> io::Result<()> {
             Ok(true) => quiet = Instant::now(),
             Ok(false) => {}
             Err(error) => rt::log(&format!("Shared input: {error}")),
+        }
+        if service.take_refresh_now() {
+            match service.refresh(options)? {
+                Some(changed) => {
+                    if changed {
+                        quiet = Instant::now();
+                    }
+                    refreshed = Instant::now();
+                }
+                None => break,
+            }
         }
     }
     fs::remove_file(path)?;

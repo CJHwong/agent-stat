@@ -2022,6 +2022,916 @@ fn shared_sidebars_keep_mouse_keyboard_new_windows_and_service_recovery() {
         );
     }
 }
+fn expect_overlay_text(sandbox: &Sandbox, client: &mut Client, window: &str) {
+    let mut output = Vec::new();
+    let deadline = SystemTime::now() + SETTLE;
+    while SystemTime::now() < deadline {
+        output.extend(client.drain(Duration::from_millis(50)));
+        if output
+            .windows(b"Esc: Close overlay".len())
+            .any(|part| part == b"Esc: Close overlay")
+        {
+            return;
+        }
+    }
+    for line in sandbox
+        .tmux(&[
+            "list-panes",
+            "-t",
+            window,
+            "-F",
+            "#{pane_id}:#{@window_sidebar}:#{pane_width}:#{pane_height}",
+        ])
+        .lines()
+    {
+        let pane = line.split(':').next().unwrap();
+        eprintln!(
+            "PANE {line} => {:?}",
+            sandbox.tmux(&["capture-pane", "-p", "-t", pane])
+        );
+    }
+    if let Ok(log) = fs::read_to_string(sandbox.root.join("state/sidebar.log")) {
+        eprintln!("SIDEBAR LOG\n{log}");
+    }
+    eprintln!("MESSAGES\n{}", sandbox.tmux(&["show-messages"]));
+    panic!("overlay text missing");
+}
+
+#[test]
+fn shared_sidebar_drag_reorders_windows_and_keeps_native_drag() {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("drag", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    let first = sandbox.tmux(&["display-message", "-p", "-t", "drag:", "#{pane_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &first,
+        "@window_sidebar_label",
+        "First window",
+    ]);
+    success(sandbox.command("drag", "enable").output().unwrap());
+    let first_window = sandbox.tmux(&["display-message", "-p", "-t", &first, "#{window_id}"]);
+    let second = sandbox.tmux(&[
+        "new-window",
+        "-d",
+        "-t",
+        "drag:",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    let second_window = sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &second,
+        "@window_sidebar_label",
+        "Second window",
+    ]);
+    let mut client = Client::attach(&sandbox, "drag");
+    client.drain(Duration::from_millis(200));
+    let sidebar = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &first,
+        "#{@window_sidebar_pane}",
+    ]);
+    client.wait("shared sidebar lists both windows", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        capture.contains("First window") && capture.contains("Second window")
+    });
+    // A drag inside a content pane still reaches tmux's own copy mode. The
+    // copy-mode table handles the release and leaves the mode.
+    client.press_motion(&sandbox, &first, (10, 5), (12, 5));
+    client.wait("content pane enters native copy mode", || {
+        sandbox.tmux(&["display-message", "-p", "-t", &first, "#{pane_in_mode}"]) == "1"
+    });
+    client.release(&sandbox, &first, (12, 5));
+    client.wait("content pane leaves copy mode on release", || {
+        sandbox.tmux(&["display-message", "-p", "-t", &first, "#{pane_in_mode}"]) == "0"
+    });
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source = capture
+        .lines()
+        .position(|line| line.contains("Second window"))
+        .unwrap() as u16;
+    let target = capture
+        .lines()
+        .position(|line| line.contains("First window"))
+        .unwrap() as u16;
+    let started = std::time::Instant::now();
+    client.drag_repeated(&sandbox, &sidebar, source, target, 30);
+    client.wait("window drag swaps the rows", || {
+        sandbox.tmux(&[
+            "list-windows",
+            "-t",
+            "drag",
+            "-F",
+            "#{window_id}:#{window_index}",
+        ]) == format!("{second_window}:0\n{first_window}:1")
+    });
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "window drag took {:?}",
+        started.elapsed()
+    );
+    client.wait("sidebar paints the swapped window order", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        let second_row = capture
+            .lines()
+            .position(|line| line.contains("Second window"));
+        let first_row = capture
+            .lines()
+            .position(|line| line.contains("First window"));
+        matches!(
+            (second_row, first_row),
+            (Some(second_row), Some(first_row)) if second_row < first_row
+        )
+    });
+}
+
+#[test]
+fn shared_sidebar_drag_reorders_panes_inside_a_window() {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("panes", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    let first = sandbox.tmux(&["display-message", "-p", "-t", "panes:", "#{pane_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &first,
+        "@window_sidebar_label",
+        "Pane A",
+    ]);
+    success(sandbox.command("panes", "enable").output().unwrap());
+    let second = sandbox.tmux(&[
+        "split-window",
+        "-h",
+        "-t",
+        &first,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &second,
+        "@window_sidebar_label",
+        "Pane B",
+    ]);
+    let mut client = Client::attach(&sandbox, "panes");
+    client.drain(Duration::from_millis(200));
+    let sidebar = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &first,
+        "#{@window_sidebar_pane}",
+    ]);
+    client.wait("shared sidebar lists both panes", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        capture.contains("Pane A") && capture.contains("Pane B")
+    });
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let first_row = capture
+        .lines()
+        .position(|line| line.contains("Pane A"))
+        .unwrap() as u16;
+    let second_row = capture
+        .lines()
+        .position(|line| line.contains("Pane B"))
+        .unwrap() as u16;
+    let before = sandbox.tmux(&[
+        "list-panes",
+        "-t",
+        "panes",
+        "-F",
+        "#{pane_id}:#{pane_index}",
+    ]);
+    let pane_index = |rows: &str, pane: &str| {
+        rows.lines()
+            .find_map(|line| {
+                line.strip_prefix(pane)?
+                    .strip_prefix(':')?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("missing pane {pane} in {rows}"))
+    };
+    let first_before = pane_index(&before, &first);
+    let second_before = pane_index(&before, &second);
+    assert_ne!(first_before, second_before);
+    client.drag(&sandbox, &sidebar, (5, second_row), (5, first_row));
+    client.wait("pane drag swaps the rows", || {
+        let after = sandbox.tmux(&[
+            "list-panes",
+            "-t",
+            "panes",
+            "-F",
+            "#{pane_id}:#{pane_index}",
+        ]);
+        pane_index(&after, &first) == second_before && pane_index(&after, &second) == first_before
+    });
+    client.wait("sidebar paints the swapped pane order", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        let first_row = capture.lines().position(|line| line.contains("Pane A"));
+        let second_row = capture.lines().position(|line| line.contains("Pane B"));
+        matches!(
+            (first_row, second_row),
+            (Some(first_row), Some(second_row)) if second_row < first_row
+        )
+    });
+}
+
+#[test]
+fn shared_sidebar_folds_and_unfolds_a_window_group() {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("fold", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    let first = sandbox.tmux(&["display-message", "-p", "-t", "fold:", "#{pane_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &first,
+        "@window_sidebar_label",
+        "Pane A",
+    ]);
+    success(sandbox.command("fold", "enable").output().unwrap());
+    let second = sandbox.tmux(&[
+        "split-window",
+        "-h",
+        "-t",
+        &first,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &second,
+        "@window_sidebar_label",
+        "Pane B",
+    ]);
+    let mut client = Client::attach(&sandbox, "fold");
+    client.drain(Duration::from_millis(200));
+    let sidebar = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &first,
+        "#{@window_sidebar_pane}",
+    ]);
+    client.wait("shared sidebar lists both panes", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        capture.contains("Pane A") && capture.contains("Pane B") && capture.contains("2 panes")
+    });
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let header = capture
+        .lines()
+        .position(|line| line.contains("2 panes"))
+        .unwrap() as u16;
+    assert!(capture.lines().nth(header as usize).unwrap().contains('▾'));
+    client.click(&sandbox, &sidebar, 0, header, false);
+    client.wait("fold hides the pane rows", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        capture.contains("2 panes")
+            && capture.contains('▸')
+            && !capture.contains("Pane A")
+            && !capture.contains("Pane B")
+    });
+    // Two clicks in the same cell inside the double-click window send only one press.
+    client.drain(Duration::from_millis(500));
+    client.click(&sandbox, &sidebar, 0, header, false);
+    client.wait("unfold restores the pane rows", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        capture.contains("Pane A") && capture.contains("Pane B") && capture.contains('▾')
+    });
+}
+
+#[test]
+fn shared_sidebar_dot_acknowledges_without_switching() {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("ack", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    let first = sandbox.tmux(&["display-message", "-p", "-t", "ack:", "#{pane_id}"]);
+    let first_pid: u32 = sandbox
+        .tmux(&["display-message", "-p", "-t", &first, "#{pane_pid}"])
+        .parse()
+        .unwrap();
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &first,
+        "@window_sidebar_label",
+        "A pane",
+    ]);
+    let path = event_file(&sandbox);
+    append_event(
+        &path,
+        serde_json::json!({"event":"Stop","session":"first","agent":"claude","agent_pid":first_pid,"tmux":first,"ts":1}),
+    );
+    let second = sandbox.tmux(&[
+        "new-window",
+        "-t",
+        "ack:",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &second,
+        "@window_sidebar_label",
+        "B pane",
+    ]);
+    success(sandbox.command("ack", "enable").output().unwrap());
+    let mut client = Client::attach(&sandbox, "ack");
+    client.drain(Duration::from_millis(200));
+    let sidebar = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        "ack:",
+        "#{@window_sidebar_pane}",
+    ]);
+    client.wait("sidebar shows the unread marker", || {
+        sandbox
+            .tmux(&["capture-pane", "-p", "-t", &sidebar])
+            .lines()
+            .any(|line| line.contains("A pane") && line.contains('●') && line.contains('*'))
+    });
+    let attention = {
+        let dump: serde_json::Value =
+            serde_json::from_str(&success(sandbox.command("ack", "dump").output().unwrap()))
+                .unwrap();
+        dump.as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["pane"].as_str() == Some(first.as_str()))
+            .unwrap()["attention"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(!attention.is_empty());
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let row = capture
+        .lines()
+        .position(|line| line.contains("A pane"))
+        .unwrap() as u16;
+    let dot = capture
+        .lines()
+        .nth(row as usize)
+        .unwrap()
+        .chars()
+        .position(|letter| letter == '●')
+        .unwrap() as u16;
+    client.click(&sandbox, &sidebar, dot, row, false);
+    client.wait("dot click marks the row seen", || {
+        sandbox.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &first,
+            "#{@window_sidebar_seen}",
+        ]) == attention
+    });
+    assert_eq!(
+        sandbox.tmux(&["display-message", "-p", "-t", "ack:", "#{pane_id}"]),
+        second,
+        "acknowledging must not switch panes"
+    );
+    client.wait("sidebar clears the unread marker", || {
+        sandbox
+            .tmux(&["capture-pane", "-p", "-t", &sidebar])
+            .lines()
+            .any(|line| line.contains("A pane") && !line.contains('*'))
+    });
+}
+
+#[test]
+fn shared_sidebar_drag_moves_a_pane_between_windows() {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("move", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    let first = sandbox.tmux(&["display-message", "-p", "-t", "move:", "#{pane_id}"]);
+    let first_window = sandbox.tmux(&["display-message", "-p", "-t", &first, "#{window_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &first,
+        "@window_sidebar_label",
+        "A one",
+    ]);
+    success(sandbox.command("move", "enable").output().unwrap());
+    let second = sandbox.tmux(&[
+        "split-window",
+        "-h",
+        "-t",
+        &first,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &second,
+        "@window_sidebar_label",
+        "A two",
+    ]);
+    let other = sandbox.tmux(&[
+        "new-window",
+        "-d",
+        "-t",
+        "move:",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    let other_window = sandbox.tmux(&["display-message", "-p", "-t", &other, "#{window_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &other,
+        "@window_sidebar_label",
+        "B pane",
+    ]);
+    let mut client = Client::attach(&sandbox, "move");
+    client.drain(Duration::from_millis(200));
+    let sidebar = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &first,
+        "#{@window_sidebar_pane}",
+    ]);
+    client.wait("shared sidebar lists both windows", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        capture.contains("A one") && capture.contains("A two") && capture.contains("B pane")
+    });
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    client.drag(&sandbox, &sidebar, (5, source_row), (5, target_row));
+    client.wait("pane drag joins another window", || {
+        let panes = sandbox.tmux(&[
+            "list-panes",
+            "-s",
+            "-t",
+            "move",
+            "-F",
+            "#{pane_id}:#{window_id}",
+        ]);
+        let window_of = |pane: &str| {
+            panes.lines().find_map(|line| {
+                line.strip_prefix(pane)?
+                    .strip_prefix(':')
+                    .map(str::to_owned)
+            })
+        };
+        window_of(&second) == Some(other_window.clone())
+            && window_of(&first) == Some(first_window.clone())
+    });
+    client.wait("sidebar paints the moved pane under its new window", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        let moved = capture.lines().position(|line| line.contains("A two"));
+        let target = capture.lines().position(|line| line.contains("B pane"));
+        matches!((moved, target), (Some(moved), Some(target)) if target < moved)
+    });
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let moved_row = capture
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    // The previous release was in this cell. A quick second press is a double click.
+    client.drain(Duration::from_millis(500));
+    client.drag(&sandbox, &sidebar, (5, moved_row), (4, 0));
+    client.wait("pane drop on + New gives it a window", || {
+        sandbox
+            .tmux(&["list-windows", "-t", "move", "-F", "#{window_id}"])
+            .lines()
+            .count()
+            == 3
+    });
+    let panes = sandbox.tmux(&[
+        "list-panes",
+        "-s",
+        "-t",
+        "move",
+        "-F",
+        "#{pane_id}:#{window_id}",
+    ]);
+    let moved_window = panes
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(&second)?
+                .strip_prefix(':')
+                .map(str::to_owned)
+        })
+        .unwrap();
+    assert_ne!(moved_window, first_window);
+    assert_ne!(moved_window, other_window);
+    assert_eq!(
+        sandbox
+            .tmux(&["list-panes", "-t", &moved_window, "-F", "#{pane_id}"])
+            .lines()
+            .count(),
+        1
+    );
+    client.wait("sidebar shows the broken out pane", || {
+        sandbox
+            .tmux(&["capture-pane", "-p", "-t", &sidebar])
+            .contains("A two")
+    });
+}
+
+struct MoveSetup {
+    sandbox: Sandbox,
+    client: Client,
+    sidebar: String,
+    first: String,
+    second: String,
+    other: String,
+    other_window: String,
+}
+
+fn move_setup() -> MoveSetup {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("move", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    let first = sandbox.tmux(&["display-message", "-p", "-t", "move:", "#{pane_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &first,
+        "@window_sidebar_label",
+        "A one",
+    ]);
+    success(sandbox.command("move", "enable").output().unwrap());
+    let second = sandbox.tmux(&[
+        "split-window",
+        "-h",
+        "-t",
+        &first,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &second,
+        "@window_sidebar_label",
+        "A two",
+    ]);
+    let other = sandbox.tmux(&[
+        "new-window",
+        "-d",
+        "-t",
+        "move:",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    let other_window = sandbox.tmux(&["display-message", "-p", "-t", &other, "#{window_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &other,
+        "@window_sidebar_label",
+        "B pane",
+    ]);
+    let mut client = Client::attach(&sandbox, "move");
+    client.drain(Duration::from_millis(200));
+    let sidebar = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &first,
+        "#{@window_sidebar_pane}",
+    ]);
+    client.wait("lists the group and the other window", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+        capture.contains("A one")
+            && capture.contains("A two")
+            && capture.contains("B pane")
+            && capture.contains("2 panes")
+    });
+    MoveSetup {
+        sandbox,
+        client,
+        sidebar,
+        first,
+        second,
+        other,
+        other_window,
+    }
+}
+
+/// A click leaves tmux's double-click window open. The next press carries no
+/// MouseDown1Pane, so only SecondClick1Pane can start the drag.
+#[test]
+fn shared_sidebar_join_after_a_click_keeps_every_pane() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let first = setup.first.clone();
+    let second = setup.second.clone();
+    let other = setup.other.clone();
+    let other_window = setup.other_window.clone();
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let header = capture()
+        .lines()
+        .position(|line| line.contains("2 panes"))
+        .unwrap() as u16;
+    setup.client.click(sandbox, &sidebar, 0, header, false);
+    setup.client.wait("fold hides the pane rows", || {
+        let current = capture();
+        current.contains('▸') && !current.contains("A two")
+    });
+    setup.client.drain(Duration::from_millis(500));
+    setup.client.click(sandbox, &sidebar, 0, header, false);
+    setup.client.wait("unfold restores the pane rows", || {
+        let current = capture();
+        current.contains('▾') && current.contains("A two")
+    });
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture()
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    setup
+        .client
+        .drag(sandbox, &sidebar, (5, source_row), (5, target_row));
+    setup.client.wait("join moves the pane after a click", || {
+        sandbox
+            .tmux(&[
+                "list-panes",
+                "-s",
+                "-t",
+                "move",
+                "-F",
+                "#{pane_id}:#{window_id}",
+            ])
+            .lines()
+            .any(|line| line == format!("{second}:{other_window}"))
+    });
+    // A quick second press in the same cell is a double click.
+    setup.client.drain(Duration::from_millis(500));
+    let moved_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    setup.client.drag(sandbox, &sidebar, (5, moved_row), (4, 0));
+    setup
+        .client
+        .wait("break gives the pane its own window", || {
+            sandbox
+                .tmux(&["list-windows", "-t", "move", "-F", "#{window_id}"])
+                .lines()
+                .count()
+                == 3
+        });
+    setup.client.drain(Duration::from_millis(500));
+    let broken_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let other_row = capture()
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    setup
+        .client
+        .drag(sandbox, &sidebar, (5, broken_row), (5, other_row));
+    setup
+        .client
+        .wait("window drag keeps the sidebar and every row", || {
+            let current = capture();
+            current.contains("A one") && current.contains("A two") && current.contains("B pane")
+        });
+    let panes = sandbox.tmux(&["list-panes", "-s", "-t", "move", "-F", "#{pane_id}"]);
+    for pane in [&first, &second, &other] {
+        assert!(
+            panes.lines().any(|line| line == pane),
+            "pane {pane} exited: {panes}"
+        );
+    }
+    let log = fs::read_to_string(sandbox.root.join("state/sidebar.log")).unwrap_or_default();
+    assert!(!log.contains("panicked"), "sidebar panicked: {log}");
+}
+
+/// Escape must cancel a drag while the focused pane is the content pane.
+#[test]
+fn shared_sidebar_escape_cancels_a_drag() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let first = setup.first.clone();
+    let second = setup.second.clone();
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture()
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    let (left, top) = setup.client.origin(sandbox, &sidebar);
+    let x = left + 6;
+    let source_y = top + source_row + 1;
+    let target_y = top + target_row + 1;
+    setup
+        .client
+        .send(format!("\x1b[<0;{x};{source_y}M").as_bytes());
+    setup.client.drain(Duration::from_millis(200));
+    setup
+        .client
+        .send(format!("\x1b[<32;{x};{target_y}M").as_bytes());
+    setup.client.drain(Duration::from_millis(200));
+    assert_eq!(
+        sandbox.tmux(&["display-message", "-p", "#{@sidebar_dragging}"]),
+        "1"
+    );
+    setup.client.send(b"\x1b");
+    setup.client.drain(Duration::from_millis(200));
+    assert_eq!(
+        sandbox.tmux(&["display-message", "-p", "#{@sidebar_dragging}"]),
+        "0"
+    );
+    setup
+        .client
+        .send(format!("\x1b[<0;{x};{target_y}m").as_bytes());
+    setup.client.drain(Duration::from_millis(500));
+    let first_window = sandbox.tmux(&["display-message", "-p", "-t", &first, "#{window_id}"]);
+    let panes = sandbox.tmux(&[
+        "list-panes",
+        "-s",
+        "-t",
+        "move",
+        "-F",
+        "#{pane_id}:#{window_id}",
+    ]);
+    assert!(
+        panes
+            .lines()
+            .any(|line| line == format!("{second}:{first_window}")),
+        "escape did not cancel the join: {panes}"
+    );
+}
+
 fn shared_services(sandbox: &Sandbox) -> Vec<u32> {
     let socket = sandbox.socket.to_string_lossy();
     let output = Command::new("ps")
@@ -2346,7 +3256,7 @@ impl Client {
         }
         panic!("Missing terminal text: {text}");
     }
-    fn click(&mut self, sandbox: &Sandbox, pane: &str, column: u16, row: u16, right: bool) {
+    fn origin(&self, sandbox: &Sandbox, pane: &str) -> (u16, u16) {
         let top: u16 = sandbox
             .tmux(&["display-message", "-p", "-t", pane, "#{pane_top}"])
             .parse()
@@ -2355,6 +3265,10 @@ impl Client {
             .tmux(&["display-message", "-p", "-t", pane, "#{pane_left}"])
             .parse()
             .unwrap();
+        (left, top)
+    }
+    fn click(&mut self, sandbox: &Sandbox, pane: &str, column: u16, row: u16, right: bool) {
+        let (left, top) = self.origin(sandbox, pane);
         let button = if right { 2 } else { 0 };
         self.send(
             format!(
@@ -2366,6 +3280,60 @@ impl Client {
             )
             .as_bytes(),
         );
+    }
+    fn press_motion(&mut self, sandbox: &Sandbox, pane: &str, from: (u16, u16), to: (u16, u16)) {
+        let (left, top) = self.origin(sandbox, pane);
+        self.send(
+            format!(
+                "\x1b[<0;{};{}M\x1b[<32;{};{}M",
+                left + from.0 + 1,
+                top + from.1 + 1,
+                left + to.0 + 1,
+                top + to.1 + 1
+            )
+            .as_bytes(),
+        );
+    }
+    fn release(&mut self, sandbox: &Sandbox, pane: &str, at: (u16, u16)) {
+        let (left, top) = self.origin(sandbox, pane);
+        self.send(format!("\x1b[<0;{};{}m", left + at.0 + 1, top + at.1 + 1).as_bytes());
+    }
+    fn drag(&mut self, sandbox: &Sandbox, pane: &str, from: (u16, u16), to: (u16, u16)) {
+        let (left, top) = self.origin(sandbox, pane);
+        let x = |column: u16| left + column + 1;
+        let y = |row: u16| top + row + 1;
+        self.send(
+            format!(
+                "\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m",
+                x(from.0),
+                y(from.1),
+                x(to.0),
+                y(to.1),
+                x(to.0),
+                y(to.1)
+            )
+            .as_bytes(),
+        );
+    }
+    /// Repeated motion inside one row must not run a helper per event.
+    fn drag_repeated(
+        &mut self,
+        sandbox: &Sandbox,
+        pane: &str,
+        from_row: u16,
+        to_row: u16,
+        repetitions: usize,
+    ) {
+        let (left, top) = self.origin(sandbox, pane);
+        let column = 1;
+        let x = left + column + 1;
+        let mut bytes = format!("\x1b[<0;{};{}M", x, top + from_row + 1);
+        for _ in 0..repetitions {
+            bytes.push_str(&format!("\x1b[<32;{};{}M", x, top + from_row + 1));
+        }
+        bytes.push_str(&format!("\x1b[<32;{};{}M", x, top + to_row + 1));
+        bytes.push_str(&format!("\x1b[<0;{};{}m", x, top + to_row + 1));
+        self.send(bytes.as_bytes());
     }
     fn resize(&mut self, width: u16) {
         self.width = width;
@@ -3143,7 +4111,13 @@ fn terminal_controls(shared: bool) {
     assert_eq!(arrow.chars().position(|letter| letter == '▶'), Some(1));
     let width = sandbox.tmux(&["display-message", "-p", "-t", &content, "#{pane_width}"]);
     client.click(&sandbox, &sidebar, 1, row as u16, false);
-    client.expect("Esc: Close overlay");
+    client.wait("rail click opens an overlay pane", || {
+        sandbox
+            .tmux(&["list-panes", "-t", &window, "-F", "#{@window_sidebar}"])
+            .lines()
+            .any(|role| role == "2")
+    });
+    expect_overlay_text(&sandbox, &mut client, &window);
     assert_eq!(
         sandbox.tmux(&["display-message", "-p", "-t", &content, "#{pane_width}"]),
         width
@@ -3156,7 +4130,7 @@ fn terminal_controls(shared: bool) {
             .any(|role| role == "2")
     });
     client.click(&sandbox, &sidebar, 1, row as u16, false);
-    client.expect("Esc: Close overlay");
+    expect_overlay_text(&sandbox, &mut client, &window);
     client.resize(120);
     client.wait("overlay docks", || {
         !sandbox
@@ -3987,4 +4961,695 @@ fn targeted_shared_scans_keep_status_identity_and_refresh_attention() {
             .tmux(&["capture-pane", "-p", "-t", &sidebar])
             .contains('●')
     });
+}
+
+/// Two clicks select the row before the drag. The third press is a triple
+/// click, which tmux also suppresses, so it must still start the drag.
+#[test]
+fn shared_sidebar_join_after_selecting_the_row_twice() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let second = setup.second.clone();
+    let other_window = setup.other_window.clone();
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture()
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    setup.client.click(sandbox, &sidebar, 0, source_row, false);
+    setup.client.click(sandbox, &sidebar, 0, source_row, false);
+    setup
+        .client
+        .drag(sandbox, &sidebar, (5, source_row), (5, target_row));
+    setup
+        .client
+        .wait("a triple click still starts the join drag", || {
+            sandbox
+                .tmux(&[
+                    "list-panes",
+                    "-s",
+                    "-t",
+                    "move",
+                    "-F",
+                    "#{pane_id}:#{window_id}",
+                ])
+                .lines()
+                .any(|line| line == format!("{second}:{other_window}"))
+        });
+}
+
+/// The click selects on release. By then the destination window is already on
+/// screen, so the rail there must carry the coming selection before tmux
+/// switches. The press is sent alone and the destination rail is checked while
+/// the source window is still current.
+#[test]
+fn shared_sidebar_press_paints_the_target_rail_before_the_switch() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let first = setup.first.clone();
+    let other = setup.other.clone();
+    let other_window = setup.other_window.clone();
+    let first_window = sandbox.tmux(&["display-message", "-p", "-t", &first, "#{window_id}"]);
+    sandbox.tmux(&["select-window", "-t", &other_window]);
+    setup.client.drain(Duration::from_millis(300));
+    let client = sandbox.tmux(&["list-clients", "-t", "move", "-F", "#{client_name}"]);
+    let source = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &other,
+        "#{@window_sidebar_pane}",
+    ]);
+    let destination = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &first,
+        "#{@window_sidebar_pane}",
+    ]);
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &source]);
+    let row = capture
+        .lines()
+        .position(|line| line.contains("A one"))
+        .unwrap() as u16;
+    let (left, top) = setup.client.origin(sandbox, &source);
+    let x = left + 5 + 1;
+    let y = top + row + 1;
+    setup.client.send(format!("\x1b[<0;{x};{y}M").as_bytes());
+    setup.client.wait(
+        "the target rail takes the coming selection on the press",
+        || {
+            sandbox
+                .tmux(&["capture-pane", "-p", "-e", "-t", &destination])
+                .lines()
+                .any(|line| line.contains("\u{1b}[7m") && line.contains("A one"))
+        },
+    );
+    setup.client.send(format!("\x1b[<0;{x};{y}m").as_bytes());
+    setup
+        .client
+        .wait("the release selects the pressed pane", || {
+            sandbox.tmux(&[
+                "display-message",
+                "-p",
+                "-c",
+                &client,
+                "#{window_id}:#{pane_id}",
+            ]) == format!("{first_window}:{first}")
+        });
+}
+
+/// A pane dropped on + New gets its own window. The window needs its rail
+/// before it becomes visible, and the dragged pane becomes the focus. A stale
+/// break that leaves the window current without a rail has nowhere to draw.
+#[test]
+fn shared_sidebar_drop_on_new_focuses_the_broken_pane_with_a_rail() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let second = setup.second.clone();
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let first_window = sandbox.tmux(&["display-message", "-p", "-t", &setup.first, "#{window_id}"]);
+    setup
+        .client
+        .drag(sandbox, &sidebar, (5, source_row), (4, 0));
+    let client = sandbox.tmux(&["list-clients", "-t", "move", "-F", "#{client_name}"]);
+    setup.client.wait("focus follows the broken pane", || {
+        let window = sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]);
+        window != first_window
+            && sandbox.tmux(&[
+                "display-message",
+                "-p",
+                "-c",
+                &client,
+                "#{window_id}:#{pane_id}",
+            ]) == format!("{window}:{second}")
+    });
+    let window = sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]);
+    let panes = sandbox.tmux(&[
+        "list-panes",
+        "-t",
+        &window,
+        "-F",
+        "#{pane_id}:#{@window_sidebar}:#{pane_active}",
+    ]);
+    assert!(
+        panes.lines().any(|line| line == format!("{second}::1")),
+        "{panes}"
+    );
+    let rail = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &second,
+        "#{@window_sidebar_pane}",
+    ]);
+    assert!(!rail.is_empty(), "the broken window has no sidebar");
+    setup.client.wait("the new rail lists the broken pane", || {
+        sandbox
+            .tmux(&["capture-pane", "-p", "-t", &rail])
+            .contains("A two")
+    });
+    let log = fs::read_to_string(sandbox.root.join("state/sidebar.log")).unwrap_or_default();
+    assert!(!log.contains("Closing empty window"), "{log}");
+}
+
+/// Reordering after a break must not empty a window. The sidebar can act on a
+/// row from an older frame, so the drop re-checks the live pane count before a
+/// join removes the last content pane.
+#[test]
+fn shared_sidebar_reorder_after_a_break_keeps_every_window_populated() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let second = setup.second.clone();
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let first_window = sandbox.tmux(&["display-message", "-p", "-t", &setup.first, "#{window_id}"]);
+    setup
+        .client
+        .drag(sandbox, &sidebar, (5, source_row), (4, 0));
+    let client = sandbox.tmux(&["list-clients", "-t", "move", "-F", "#{client_name}"]);
+    setup.client.wait("focus follows the broken pane", || {
+        let window = sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]);
+        window != first_window
+            && sandbox.tmux(&[
+                "display-message",
+                "-p",
+                "-c",
+                &client,
+                "#{window_id}:#{pane_id}",
+            ]) == format!("{window}:{second}")
+    });
+    let broken_window = sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]);
+    let rail = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &second,
+        "#{@window_sidebar_pane}",
+    ]);
+    setup.client.wait("the broken rail lists every row", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &rail]);
+        capture.contains("A two") && capture.contains("B pane")
+    });
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &rail]);
+    let source_row = capture
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    let target_index = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &setup.other,
+        "#{window_index}",
+    ]);
+    setup
+        .client
+        .drag(sandbox, &rail, (1, source_row), (1, target_row));
+    setup.client.wait("the reorder swaps the window order", || {
+        sandbox.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &broken_window,
+            "#{window_index}",
+        ]) == target_index
+    });
+    let panes = sandbox.tmux(&[
+        "list-panes",
+        "-s",
+        "-t",
+        "move",
+        "-F",
+        "#{window_id}:#{@window_sidebar}",
+    ]);
+    let mut windows = std::collections::HashMap::<String, bool>::new();
+    for line in panes.lines() {
+        let (window, role) = line.split_once(':').unwrap();
+        let content = windows.entry(window.to_owned()).or_insert(false);
+        *content |= role.is_empty();
+    }
+    assert!(windows.values().all(|content| *content), "{panes}");
+    let log = fs::read_to_string(sandbox.root.join("state/sidebar.log")).unwrap_or_default();
+    assert!(!log.contains("Closing empty window"), "{log}");
+}
+
+/// A window with one content pane has no child row. Its body must still move
+/// that pane into another window, not swap the windows. The source window has
+/// no content left afterwards, so the normal ensure pass closes it.
+#[test]
+fn shared_sidebar_single_pane_row_joins_another_window() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let second = setup.second.clone();
+    let other_window = setup.other_window.clone();
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let first_window = sandbox.tmux(&["display-message", "-p", "-t", &setup.first, "#{window_id}"]);
+    setup
+        .client
+        .drag(sandbox, &sidebar, (5, source_row), (4, 0));
+    let client = sandbox.tmux(&["list-clients", "-t", "move", "-F", "#{client_name}"]);
+    setup.client.wait("focus follows the broken pane", || {
+        let window = sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]);
+        window != first_window
+            && sandbox.tmux(&[
+                "display-message",
+                "-p",
+                "-c",
+                &client,
+                "#{window_id}:#{pane_id}",
+            ]) == format!("{window}:{second}")
+    });
+    let broken_window = sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]);
+    let rail = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &second,
+        "#{@window_sidebar_pane}",
+    ]);
+    assert!(!rail.is_empty(), "the broken window has no sidebar");
+    setup.client.wait("the broken rail lists every row", || {
+        let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &rail]);
+        capture.contains("A two") && capture.contains("B pane")
+    });
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &rail]);
+    let source_row = capture
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    setup
+        .client
+        .drag(sandbox, &rail, (5, source_row), (5, target_row));
+    setup
+        .client
+        .wait("the single pane joins the target window", || {
+            sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]) == other_window
+        });
+    setup.client.wait("the emptied source window closes", || {
+        !sandbox
+            .tmux(&["list-windows", "-t", "move", "-F", "#{window_id}"])
+            .lines()
+            .any(|line| line == broken_window)
+    });
+    assert!(
+        sandbox
+            .tmux(&["list-panes", "-t", &other_window, "-F", "#{pane_id}",])
+            .lines()
+            .any(|line| line == second),
+        "the joined pane is gone"
+    );
+}
+
+/// A window target resolves to the window's active pane, and the sidebar is a
+/// pane. With the target rail active, a join on the window splits the rail and
+/// the moved pane lands under it. The join must target a content pane instead.
+#[test]
+fn shared_sidebar_join_keeps_the_columns_when_the_target_rail_is_active() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let second = setup.second.clone();
+    let other_window = setup.other_window.clone();
+    let target_rail = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &setup.other,
+        "#{@window_sidebar_pane}",
+    ]);
+    assert!(!target_rail.is_empty(), "the target window has no rail");
+    sandbox.tmux(&["select-pane", "-t", &target_rail]);
+    assert_eq!(
+        sandbox.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &target_rail,
+            "#{pane_active}",
+        ]),
+        "1"
+    );
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture()
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    setup
+        .client
+        .drag(sandbox, &sidebar, (5, source_row), (5, target_row));
+    setup.client.wait("the pane joins the target window", || {
+        sandbox
+            .tmux(&["list-panes", "-t", &other_window, "-F", "#{pane_id}"])
+            .lines()
+            .any(|line| line == second)
+    });
+    let panes = sandbox.tmux(&[
+        "list-panes",
+        "-t",
+        &other_window,
+        "-F",
+        "#{pane_id}:#{pane_left}:#{pane_top}:#{pane_width}:#{pane_height}:#{@window_sidebar}",
+    ]);
+    let rows = panes
+        .lines()
+        .map(|line| line.split(':').collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let rail = rows
+        .iter()
+        .find(|fields| fields[5] == "1")
+        .expect("the target window has no rail");
+    let joined = rows
+        .iter()
+        .find(|fields| fields[0] == second)
+        .expect("the joined pane is gone");
+    let rail_left = rail[1].parse::<u16>().unwrap();
+    let rail_width = rail[3].parse::<u16>().unwrap();
+    assert!(
+        joined[1].parse::<u16>().unwrap() >= rail_left + rail_width,
+        "the join split the rail: {panes}"
+    );
+    let tallest = rows
+        .iter()
+        .map(|fields| fields[4].parse::<u16>().unwrap())
+        .max()
+        .unwrap();
+    assert_eq!(
+        rail[4].parse::<u16>().unwrap(),
+        tallest,
+        "the join shortened the rail: {panes}"
+    );
+}
+
+/// A join into a window whose content panes form one column should tile them:
+/// two in the first row and the last one spanning below.
+#[test]
+fn shared_sidebar_join_tiles_the_content() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let second = setup.second.clone();
+    let other_window = setup.other_window.clone();
+    sandbox.tmux(&["split-window", "-d", "-v", "-t", &setup.other, "sleep 3600"]);
+    let target_rail = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &setup.other,
+        "#{@window_sidebar_pane}",
+    ]);
+    assert!(!target_rail.is_empty(), "the target window has no rail");
+    let rail_width = sandbox.tmux(&["display-message", "-p", "-t", &target_rail, "#{pane_width}"]);
+    sandbox.tmux(&["select-pane", "-t", &target_rail]);
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture()
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    setup
+        .client
+        .drag(sandbox, &sidebar, (5, source_row), (5, target_row));
+    setup.client.wait("the pane joins the target window", || {
+        sandbox
+            .tmux(&["list-panes", "-t", &other_window, "-F", "#{pane_id}"])
+            .lines()
+            .any(|line| line == second)
+    });
+    let content = || {
+        sandbox
+            .tmux(&[
+                "list-panes",
+                "-t",
+                &other_window,
+                "-F",
+                "#{pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{@window_sidebar}",
+            ])
+            .lines()
+            .filter_map(|line| {
+                let fields = line.split('\t').collect::<Vec<_>>();
+                if fields.len() != 6 || !fields[5].is_empty() {
+                    return None;
+                }
+                Some((
+                    fields[0].to_owned(),
+                    fields[1].parse::<u16>().unwrap(),
+                    fields[2].parse::<u16>().unwrap(),
+                    fields[3].parse::<u16>().unwrap(),
+                    fields[4].parse::<u16>().unwrap(),
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    setup.client.wait("the content panes tile", || {
+        let content = content();
+        if content.len() != 3 {
+            return false;
+        }
+        let mut tops = content.iter().map(|pane| pane.2).collect::<Vec<_>>();
+        tops.sort_unstable();
+        tops.dedup();
+        let mut widths = content.iter().map(|pane| pane.3).collect::<Vec<_>>();
+        widths.sort_unstable();
+        widths.dedup();
+        tops.len() == 2 && widths.len() == 2
+    });
+    let content = content();
+    assert_eq!(content.len(), 3);
+    let rail = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &target_rail,
+        "#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}",
+    ]);
+    let rail = rail
+        .split('\t')
+        .map(|value| value.parse::<u16>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rail[2].to_string(),
+        rail_width,
+        "the join changed the rail width"
+    );
+    let window_width = sandbox
+        .tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &other_window,
+            "#{window_width}",
+        ])
+        .parse::<u16>()
+        .unwrap();
+    let content_left = rail[0] + rail[2] + 1;
+    let content_width = window_width - content_left;
+    let wide = content
+        .iter()
+        .find(|pane| pane.3 == content_width)
+        .unwrap_or_else(|| panic!("no spanning pane: {content:?}"));
+    assert_eq!(wide.1, content_left, "{content:?}");
+    let top = content
+        .iter()
+        .filter(|pane| pane.3 != content_width)
+        .collect::<Vec<_>>();
+    assert_eq!(top.len(), 2, "{content:?}");
+    assert_eq!(
+        top[0].2, top[1].2,
+        "the first row is not level: {content:?}"
+    );
+    assert!(
+        wide.2 > top[0].2,
+        "the spanning pane is not below: {content:?}"
+    );
+    let narrow = top[0].3.max(top[1].3) - top[0].3.min(top[1].3);
+    assert!(narrow <= 1, "the first row is uneven: {content:?}");
+    assert!(rail[3] > wide.4, "the rail does not span both rows");
+}
+
+/// A window holds four content panes. A fifth join is refused, and the footer
+/// names the limit while the pointer is over the row.
+#[test]
+fn shared_sidebar_join_refuses_a_full_window() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let second = setup.second.clone();
+    let other_window = setup.other_window.clone();
+    for _ in 0..3 {
+        sandbox.tmux(&["split-window", "-d", "-t", &setup.other, "sleep 3600"]);
+    }
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    setup.client.wait("the rail counts four target panes", || {
+        capture().contains("4 panes")
+    });
+    let target_rail = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &setup.other,
+        "#{@window_sidebar_pane}",
+    ]);
+    assert!(!target_rail.is_empty(), "the target window has no rail");
+    let count = sandbox
+        .tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &other_window,
+            "#{window_panes}",
+        ])
+        .parse::<usize>()
+        .unwrap()
+        - 1;
+    assert_eq!(count, 4);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture()
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    let (left, top) = setup.client.origin(sandbox, &sidebar);
+    setup.client.send(
+        format!(
+            "\x1b[<0;{};{}M\x1b[<32;{};{}M",
+            left + 5 + 1,
+            top + source_row + 1,
+            left + 5 + 1,
+            top + target_row + 1
+        )
+        .as_bytes(),
+    );
+    setup.client.wait("the footer names the full window", || {
+        capture().contains("Four panes max")
+    });
+    setup.client.release(sandbox, &sidebar, (5, target_row));
+    let first_window = sandbox.tmux(&["display-message", "-p", "-t", &setup.first, "#{window_id}"]);
+    assert_eq!(
+        sandbox.tmux(&["display-message", "-p", "-t", &second, "#{window_id}"]),
+        first_window,
+        "the full window took the pane"
+    );
+    let count = sandbox
+        .tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &other_window,
+            "#{window_panes}",
+        ])
+        .parse::<usize>()
+        .unwrap()
+        - 1;
+    assert_eq!(count, 4);
+}
+
+/// The Split action follows the same limit. A full window shows the reason in
+/// the split menu instead of the two split entries.
+#[test]
+fn shared_sidebar_split_menu_stops_at_four_panes() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let other_window = setup.other_window.clone();
+    for _ in 0..3 {
+        sandbox.tmux(&["split-window", "-d", "-t", &setup.other, "sleep 3600"]);
+    }
+    sandbox.tmux(&["select-window", "-t", &other_window]);
+    let rail = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &setup.other,
+        "#{@window_sidebar_pane}",
+    ]);
+    setup.client.drain(Duration::from_millis(300));
+    setup.client.click(sandbox, &rail, 10, 0, false);
+    setup.client.expect("Four panes max");
+    setup.client.send(b"\x1b");
+    assert_eq!(
+        sandbox.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &other_window,
+            "#{window_panes}",
+        ]),
+        "5"
+    );
+}
+
+/// The drag hint appears while the button is still down, so the pending move
+/// is visible before the release.
+#[test]
+fn shared_sidebar_drag_hint_names_the_move_before_the_release() {
+    let mut setup = move_setup();
+    let sandbox = &setup.sandbox;
+    let sidebar = setup.sidebar.clone();
+    let capture = || sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let source_row = capture()
+        .lines()
+        .position(|line| line.contains("A two"))
+        .unwrap() as u16;
+    let target_row = capture()
+        .lines()
+        .position(|line| line.contains("B pane"))
+        .unwrap() as u16;
+    let index = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &setup.other,
+        "#{window_index}",
+    ]);
+    let (left, top) = setup.client.origin(sandbox, &sidebar);
+    setup.client.send(
+        format!(
+            "\x1b[<0;{};{}M\x1b[<32;{};{}M",
+            left + 5 + 1,
+            top + source_row + 1,
+            left + 5 + 1,
+            top + target_row + 1
+        )
+        .as_bytes(),
+    );
+    setup.client.wait("the hint names the join", || {
+        capture().contains(&format!("Join to {index}"))
+    });
+    setup.client.release(sandbox, &sidebar, (5, target_row));
 }

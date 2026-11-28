@@ -252,18 +252,27 @@ fn menu(options: &Options, entry: &Entry, split_only: bool) -> io::Result<()> {
             rt::background(&rt::command(options, "new", Some(pane))?),
         );
     }
-    item(
-        &mut args,
-        "Split side by side",
-        "%",
-        format!("split-window -h -t {pane} -c {}", rt::quote(&cwd)),
-    );
-    item(
-        &mut args,
-        "Split above and below",
-        "\"",
-        format!("split-window -v -t {pane} -c {}", rt::quote(&cwd)),
-    );
+    if model::content_panes(&options.socket, &entry.window)? < model::MAX_CONTENT_PANES {
+        item(
+            &mut args,
+            "Split side by side",
+            "%",
+            format!("split-window -h -t {pane} -c {}", rt::quote(&cwd)),
+        );
+        item(
+            &mut args,
+            "Split above and below",
+            "\"",
+            format!("split-window -v -t {pane} -c {}", rt::quote(&cwd)),
+        );
+    } else {
+        item(
+            &mut args,
+            "Four panes max",
+            "",
+            "display-message 'Four panes max'".into(),
+        );
+    }
     if !split_only {
         append_menu(options, entry, &mut args)?;
     }
@@ -356,6 +365,7 @@ fn append_menu(options: &Options, entry: &Entry, args: &mut Vec<String>) -> io::
     Ok(())
 }
 fn close_empty_window(options: &Options, window: &str) -> io::Result<()> {
+    rt::log(&format!("Closing empty window {window}"));
     let current = field(options, window, "#{window_active} #{window_index}")?;
     let fields = current.split_whitespace().collect::<Vec<_>>();
     if fields.first() != Some(&"1") {
@@ -788,10 +798,10 @@ pub fn overlay(options: &Options, help: bool) -> io::Result<()> {
     } else {
         0
     };
-    let mut args = vec!["new-pane".into()];
-    if help {
-        args.push("-d".into());
-    }
+    // Start a placeholder first, then set the pane role, then run the UI. A
+    // release from the click that opened the overlay can arrive before the
+    // role exists, and its SGR sequence can split into an Escape in the UI.
+    let mut args = vec!["new-pane".into(), "-d".into()];
     args.extend([
         "-t".into(),
         pane,
@@ -806,7 +816,8 @@ pub fn overlay(options: &Options, help: bool) -> io::Result<()> {
         "-P".into(),
         "-F".into(),
         "#{pane_id}".into(),
-        rt::command(options, if help { "prefix-help" } else { "overlay" }, None)?,
+        "sleep".into(),
+        "300".into(),
     ]);
     let overlay = rt::call(options, args)?;
     model::tmux(
@@ -824,6 +835,20 @@ pub fn overlay(options: &Options, help: bool) -> io::Result<()> {
         &options.socket,
         &["set-option", "-p", "-t", &overlay, "pane-border-format", ""],
     )?;
+    let command = rt::command(options, if help { "prefix-help" } else { "overlay" }, None)?;
+    rt::call(
+        options,
+        vec![
+            "respawn-pane".into(),
+            "-k".into(),
+            "-t".into(),
+            overlay.clone(),
+            command,
+        ],
+    )?;
+    if !help {
+        model::tmux(&options.socket, &["select-pane", "-t", &overlay])?;
+    }
     Ok(())
 }
 

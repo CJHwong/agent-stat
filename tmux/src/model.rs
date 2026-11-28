@@ -1,5 +1,6 @@
 use regex::Regex;
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -384,25 +385,422 @@ pub fn matches(entry: &Entry, query: &str) -> bool {
         .all(|term| haystack.contains(term))
 }
 
+/// Selecting the current window fires `after-select-window`, which runs the
+/// ensure, redraw, and auto-zoom hooks a second time. tmux decides after the
+/// pane change, so a stale snapshot cannot skip a needed window select.
+fn select_arguments(entry: &Entry) -> Vec<String> {
+    vec![
+        "if-shell".into(),
+        "-F".into(),
+        format!("#{{!=:#{{window_id}},{}}}", entry.window),
+        format!(
+            "select-pane -t {} ; select-window -t {}",
+            entry.pane, entry.window
+        ),
+        format!("select-pane -t {}", entry.pane),
+    ]
+}
+
 pub fn select(socket: &str, entry: &Entry) -> io::Result<()> {
+    let arguments = select_arguments(entry);
+    let references = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+    tmux(socket, &references)?;
+    Ok(())
+}
+
+/// Mark a row seen without selecting its pane. The next snapshot reads the
+/// same option and clears the dot.
+pub fn ack(socket: &str, entry: &Entry) -> io::Result<()> {
+    if entry.attention.is_empty() {
+        return Ok(());
+    }
     tmux(
         socket,
         &[
-            "select-pane",
+            "set-option",
+            "-p",
             "-t",
             &entry.pane,
-            ";",
-            "select-window",
-            "-t",
-            &entry.window,
+            "@window_sidebar_seen",
+            &entry.attention,
         ],
     )?;
     Ok(())
 }
 
+pub fn swap_pane(socket: &str, source: &str, target: &str) -> io::Result<()> {
+    tmux(socket, &["swap-pane", "-d", "-s", source, "-t", target])?;
+    Ok(())
+}
+
+pub fn swap_window(socket: &str, source: &str, target: &str) -> io::Result<()> {
+    tmux(socket, &["swap-window", "-d", "-s", source, "-t", target])?;
+    Ok(())
+}
+
+struct PaneBox {
+    id: String,
+    rail: bool,
+    active: bool,
+    last: bool,
+    left: u16,
+    top: u16,
+}
+
+fn window_panes(socket: &str, window: &str) -> io::Result<Vec<PaneBox>> {
+    let rows = tmux(
+        socket,
+        &[
+            "list-panes",
+            "-t",
+            window,
+            "-F",
+            "#{pane_id}\t#{@window_sidebar}\t#{pane_active}\t#{pane_last}\t#{pane_left}\t#{pane_top}",
+        ],
+    )?;
+    let mut panes = Vec::new();
+    for row in rows.lines() {
+        let fields = row.split('\t').collect::<Vec<_>>();
+        if fields.len() != 6 {
+            continue;
+        }
+        let (Ok(left), Ok(top)) = (fields[4].parse::<u16>(), fields[5].parse::<u16>()) else {
+            continue;
+        };
+        panes.push(PaneBox {
+            id: fields[0].to_owned(),
+            rail: fields[1] == "1",
+            active: fields[2] == "1",
+            last: fields[3] == "1",
+            left,
+            top,
+        });
+    }
+    Ok(panes)
+}
+
+/// Resolve the pane that receives a join. tmux resolves a window target to the
+/// active pane, and the sidebar is a pane too. When the sidebar is active,
+/// a join on the window splits the sidebar and the new pane lands below it.
+fn join_target(panes: &[PaneBox]) -> io::Result<&PaneBox> {
+    let content = panes.iter().filter(|pane| !pane.rail).collect::<Vec<_>>();
+    let index = content
+        .iter()
+        .position(|pane| pane.active)
+        .or_else(|| content.iter().position(|pane| pane.last))
+        .unwrap_or(0);
+    content
+        .get(index)
+        .copied()
+        .ok_or_else(|| io::Error::other("The target window has no content pane"))
+}
+
+/// Split a total size across cells, leaving one column or row for each border.
+/// The first cells take the remainder, so the sizes differ by at most one.
+fn cell_sizes(total: u16, count: u16) -> Option<Vec<u16>> {
+    let space = total.checked_sub(count.checked_sub(1)?)?;
+    let base = space / count;
+    let extra = space % count;
+    Some(
+        (0..count)
+            .map(|index| base + u16::from(index < extra))
+            .collect(),
+    )
+}
+
+/// Choose the grid for a content area. Two panes stay side by side when the
+/// area is wide. Counts above two use square rows, and the last row spans.
+fn grid_shape(count: u16, width: u16, height: u16) -> (u16, u16) {
+    if count == 2 {
+        return if width >= height { (1, 2) } else { (2, 1) };
+    }
+    let rows = (1..=u32::from(count))
+        .find(|rows| rows * rows >= u32::from(count))
+        .unwrap_or(u32::from(count)) as u16;
+    let cols = u32::from(count).div_ceil(u32::from(rows)) as u16;
+    (rows, cols)
+}
+
+/// Rebuild a tmux 3.8 layout as a grid: the rail keeps its width and the
+/// content panes fill rows of about equal height. Older tmux returns a compact
+/// layout string, so the join keeps its split and this function returns None.
+fn grid_layout(raw: &str, rail: &str) -> Option<String> {
+    let layout: Value = serde_json::from_str(raw).ok()?;
+    let root = layout.get("L")?;
+    let width = u16::try_from(root.get("w")?.as_u64()?).ok()?;
+    let height = u16::try_from(root.get("h")?.as_u64()?).ok()?;
+    let mut leaves = Vec::new();
+    layout_leaves(root, &mut leaves);
+    let rail_leaf = leaves
+        .iter()
+        .find(|leaf| leaf.get("I").and_then(Value::as_str) == Some(rail))?;
+    let rail_width = u16::try_from(rail_leaf.get("w")?.as_u64()?).ok()?;
+    let active = leaves
+        .iter()
+        .find(|leaf| leaf.get("a").and_then(Value::as_bool) == Some(true))
+        .and_then(|leaf| leaf.get("I"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut content = leaves
+        .iter()
+        .filter(|leaf| leaf.get("I").and_then(Value::as_str) != Some(rail))
+        .collect::<Vec<_>>();
+    content.sort_by_key(|leaf| {
+        (
+            leaf.get("y").and_then(Value::as_u64).unwrap_or(0),
+            leaf.get("x").and_then(Value::as_u64).unwrap_or(0),
+        )
+    });
+    let count = u16::try_from(content.len()).ok()?;
+    if count < 2 {
+        return None;
+    }
+    let content_x = rail_width.checked_add(1)?;
+    let content_width = width.checked_sub(content_x)?;
+    let (rows, cols) = grid_shape(count, content_width, height);
+    let row_heights = cell_sizes(height, rows)?;
+    let mut remaining = count;
+    let mut index = 0usize;
+    let mut y = 0u16;
+    let mut row_cells = Vec::with_capacity(rows as usize);
+    for row_height in &row_heights {
+        let in_row = cols.min(remaining);
+        let widths = cell_sizes(content_width, in_row)?;
+        let mut x = content_x;
+        let mut pane_cells = Vec::with_capacity(in_row as usize);
+        for (leaf, pane_width) in content[index..index + in_row as usize].iter().zip(&widths) {
+            let id = leaf.get("I")?.as_str()?;
+            pane_cells.push(leaf_cell(
+                leaf,
+                *pane_width,
+                *row_height,
+                x,
+                y,
+                active.as_deref() == Some(id),
+            )?);
+            x = x.checked_add(*pane_width + 1)?;
+        }
+        if in_row == 1 {
+            row_cells.push(pane_cells.pop()?);
+        } else {
+            row_cells.push(serde_json::json!({
+                "t": "h",
+                "w": content_width,
+                "h": row_height,
+                "x": content_x,
+                "y": y,
+                "c": pane_cells,
+            }));
+        }
+        index += in_row as usize;
+        remaining -= in_row;
+        y = y.checked_add(*row_height + 1)?;
+    }
+    let content_cell = if rows == 1 {
+        row_cells.pop()?
+    } else {
+        serde_json::json!({
+            "t": "v",
+            "w": content_width,
+            "h": height,
+            "x": content_x,
+            "y": 0,
+            "c": row_cells,
+        })
+    };
+    let children = vec![
+        leaf_cell(
+            rail_leaf,
+            rail_width,
+            height,
+            0,
+            0,
+            active.as_deref() == Some(rail),
+        )?,
+        content_cell,
+    ];
+    Some(
+        serde_json::json!({
+            "V": layout.get("V").cloned().unwrap_or(serde_json::json!(2)),
+            "L": {"t": "h", "w": width, "h": height, "x": 0, "y": 0, "c": children},
+        })
+        .to_string(),
+    )
+}
+
+fn layout_leaves<'a>(cell: &'a Value, leaves: &mut Vec<&'a Value>) {
+    if cell.get("t").and_then(Value::as_str) == Some("p") {
+        leaves.push(cell);
+    } else if let Some(children) = cell.get("c").and_then(Value::as_array) {
+        for child in children {
+            layout_leaves(child, leaves);
+        }
+    }
+}
+
+fn leaf_cell(
+    source: &Value,
+    width: u16,
+    height: u16,
+    x: u16,
+    y: u16,
+    active: bool,
+) -> Option<Value> {
+    let mut leaf = serde_json::Map::new();
+    leaf.insert("t".into(), serde_json::json!("p"));
+    leaf.insert("w".into(), serde_json::json!(width));
+    leaf.insert("h".into(), serde_json::json!(height));
+    leaf.insert("x".into(), serde_json::json!(x));
+    leaf.insert("y".into(), serde_json::json!(y));
+    leaf.insert("i".into(), source.get("i")?.clone());
+    leaf.insert("I".into(), source.get("I")?.clone());
+    if active {
+        leaf.insert("a".into(), serde_json::json!(true));
+    }
+    Some(Value::Object(leaf))
+}
+
+/// Tile the content panes of the target window. The target window is not
+/// current, so the change is unseen.
+fn grid_content(socket: &str, window: &str, rail: &str) -> io::Result<()> {
+    let raw = tmux(
+        socket,
+        &["display-message", "-p", "-t", window, "#{window_layout}"],
+    )?;
+    let Some(grid) = grid_layout(&raw, rail) else {
+        return Ok(());
+    };
+    tmux(socket, &["select-layout", "-t", window, &grid])?;
+    Ok(())
+}
+
+/// A window keeps at most four content panes, so each cell stays readable.
+pub const MAX_CONTENT_PANES: usize = 4;
+
+/// Move a pane into another window without making it active. The target is a
+/// content pane, so a join never splits the sidebar. A window at the pane limit
+/// refuses the join. A content area with one row or one column is tiled into a
+/// balanced grid.
+pub fn join_pane(socket: &str, pane: &str, window: &str) -> io::Result<()> {
+    if content_panes(socket, window)? >= MAX_CONTENT_PANES {
+        return Ok(());
+    }
+    let panes = window_panes(socket, window)?;
+    let target = join_target(&panes)?;
+    let content = panes.iter().filter(|pane| !pane.rail).collect::<Vec<_>>();
+    let column = content.iter().all(|pane| pane.left == content[0].left);
+    let row = content.iter().all(|pane| pane.top == content[0].top);
+    let rail = panes
+        .iter()
+        .find(|pane| pane.rail)
+        .map(|pane| pane.id.clone());
+    tmux(
+        socket,
+        &["join-pane", "-d", "-s", pane, "-t", target.id.as_str()],
+    )?;
+    if let Some(rail) = rail {
+        if row || column {
+            grid_content(socket, window, &rail)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pull a pane out into its own window without making that window current.
+/// The caller creates the sidebar there before it focuses the window.
+pub fn break_pane(socket: &str, pane: &str) -> io::Result<String> {
+    tmux(
+        socket,
+        &["break-pane", "-d", "-s", pane, "-P", "-F", "#{window_id}"],
+    )
+}
+
+/// Focus one pane and its window. The pane is set before the window appears,
+/// so the window paints with the dropped pane already active.
+pub fn focus_pane(socket: &str, pane: &str, window: &str) -> io::Result<()> {
+    tmux(
+        socket,
+        &[
+            "select-pane",
+            "-t",
+            pane,
+            ";",
+            "select-window",
+            "-t",
+            window,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Count the content panes in a window. The sidebar can act on a row from an
+/// older frame, so a join or break checks the live count before it removes the
+/// last content pane and leaves the window holding only its sidebar.
+pub fn content_panes(socket: &str, window: &str) -> io::Result<usize> {
+    let rows = tmux(
+        socket,
+        &[
+            "list-panes",
+            "-t",
+            window,
+            "-F",
+            "#{pane_id}\t#{@window_sidebar}",
+        ],
+    )?;
+    Ok(rows
+        .lines()
+        .filter(|row| {
+            row.split_once('\t')
+                .is_some_and(|(_, role)| role.is_empty())
+        })
+        .count())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_join_tiles_the_content_around_the_rail() {
+        let four = r#"{"V":2,"L":{"t":"h","w":167,"h":40,"x":0,"y":0,"c":[{"t":"p","w":28,"h":40,"x":0,"y":0,"i":1,"I":"%1"},{"t":"v","w":138,"h":40,"x":29,"y":0,"c":[{"t":"h","w":138,"h":10,"x":29,"y":0,"c":[{"t":"p","w":69,"h":10,"x":29,"y":0,"a":true,"i":2,"I":"%0"},{"t":"p","w":68,"h":10,"x":99,"y":0,"i":3,"I":"%6"}]},{"t":"p","w":138,"h":9,"x":29,"y":11,"i":4,"I":"%4"},{"t":"p","w":138,"h":19,"x":29,"y":21,"i":5,"I":"%2"}]}]}}"#;
+        let grid = grid_layout(four, "%1").unwrap();
+        let value: Value = serde_json::from_str(&grid).unwrap();
+        let children = value["L"]["c"].as_array().unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0]["I"].as_str(), Some("%1"));
+        assert_eq!(children[0]["w"].as_u64(), Some(28));
+        let content = &children[1];
+        assert_eq!(content["t"].as_str(), Some("v"));
+        let rows = content["c"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let top = rows[0]["c"].as_array().unwrap();
+        assert_eq!(top[0]["I"].as_str(), Some("%0"));
+        assert_eq!(top[1]["I"].as_str(), Some("%6"));
+        assert_eq!(top[0]["w"].as_u64(), Some(69));
+        assert_eq!(top[1]["w"].as_u64(), Some(68));
+        assert_eq!(rows[0]["h"].as_u64(), Some(20));
+        assert_eq!(rows[1]["y"].as_u64(), Some(21));
+        assert_eq!(rows[1]["h"].as_u64(), Some(19));
+        assert_eq!(top[0]["a"].as_bool(), Some(true));
+        let bottom = rows[1]["c"].as_array().unwrap();
+        assert_eq!(bottom[0]["I"].as_str(), Some("%4"));
+        assert_eq!(bottom[1]["I"].as_str(), Some("%2"));
+
+        let three = r#"{"V":2,"L":{"t":"h","w":120,"h":40,"x":0,"y":0,"c":[{"t":"p","w":28,"h":40,"x":0,"y":0,"a":true,"i":0,"I":"%4"},{"t":"v","w":91,"h":40,"x":29,"y":0,"c":[{"t":"p","w":91,"h":10,"x":29,"y":0,"i":1,"I":"%3"},{"t":"p","w":91,"h":9,"x":29,"y":11,"i":2,"I":"%2"},{"t":"p","w":91,"h":19,"x":29,"y":21,"i":3,"I":"%5"}]}]}}"#;
+        let grid = grid_layout(three, "%4").unwrap();
+        let value: Value = serde_json::from_str(&grid).unwrap();
+        assert_eq!(value["L"]["c"][0]["a"].as_bool(), Some(true));
+        let rows = value["L"]["c"][1]["c"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let top = rows[0]["c"].as_array().unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0]["w"].as_u64(), Some(45));
+        assert_eq!(rows[1]["t"].as_str(), Some("p"));
+        assert_eq!(rows[1]["w"].as_u64(), Some(91));
+        assert_eq!(rows[1]["y"].as_u64(), Some(21));
+        assert_eq!(grid_layout("b25d,80x24,0,0", "%1"), None);
+        assert_eq!(grid_layout(four, "%99"), None);
+    }
 
     #[test]
     fn entries_from_keeps_only_the_named_session() {
@@ -422,6 +820,25 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "First");
         assert!(entries[0].active);
+    }
+
+    #[test]
+    fn selecting_the_current_window_skips_the_window_command() {
+        let entry = Entry {
+            pane: "%1".into(),
+            window: "@1".into(),
+            ..Entry::default()
+        };
+        assert_eq!(
+            select_arguments(&entry),
+            vec![
+                "if-shell",
+                "-F",
+                "#{!=:#{window_id},@1}",
+                "select-pane -t %1 ; select-window -t @1",
+                "select-pane -t %1"
+            ]
+        );
     }
 
     #[test]

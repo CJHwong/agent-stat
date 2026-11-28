@@ -5,6 +5,12 @@ use crossterm::event::{
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, env, io, os::unix::net::UnixDatagram, time::Duration};
 
+/// An unbound mouse release reaches a pane only when the pane asked for mouse
+/// events or a mode owns it. A bound key must forward under the same condition.
+/// Floating overlays (roles 2 and 3) take clicks on the press, and a release
+/// whose SGR sequence splits can parse as Escape and close them.
+const POINTER_FALLBACK: &str = "if-shell -F '#{&&:#{||:#{pane_in_mode},#{mouse_any_flag}},#{||:#{==:#{@window_sidebar},},#{==:#{@window_sidebar},1}}}' 'send-keys -M'";
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Request {
     pub pane: String,
@@ -24,6 +30,22 @@ pub fn send(options: &Options) -> io::Result<()> {
             .clone()
             .ok_or_else(|| io::Error::other("Missing input event"))?,
     };
+    if let Some(row) = drag_row(&request.input) {
+        let result = model::tmux(
+            &options.socket,
+            &[
+                "set-option",
+                "-p",
+                "-t",
+                &request.pane,
+                "@sidebar_drag_row",
+                row,
+            ],
+        );
+        if let Err(error) = result {
+            rt::log(&format!("Sidebar drag row: {error}"));
+        }
+    }
     let path = shared::endpoint(options)?;
     let socket = UnixDatagram::unbound()?;
     let bytes = serde_json::to_vec(&request)?;
@@ -50,8 +72,12 @@ pub(crate) fn event(input: &str) -> io::Result<Event> {
     let fields = input.split(':').collect::<Vec<_>>();
     if fields.len() == 3 {
         let kind = match fields[0] {
-            // The existing mouse handler activates left clicks on release.
-            "mouse-left" => MouseEventKind::Up(MouseButton::Left),
+            // A click selects on release, so a drag keeps its source sidebar
+            // visible. A drag ends in its own event and sends no release.
+            "mouse-left" => MouseEventKind::Down(MouseButton::Left),
+            "mouse-up" => MouseEventKind::Up(MouseButton::Left),
+            "mouse-drag" => MouseEventKind::Drag(MouseButton::Left),
+            "mouse-drag-end" => MouseEventKind::Up(MouseButton::Left),
             "mouse-right" => MouseEventKind::Down(MouseButton::Right),
             "wheel-up" => MouseEventKind::ScrollUp,
             "wheel-down" => MouseEventKind::ScrollDown,
@@ -77,6 +103,43 @@ pub(crate) fn event(input: &str) -> io::Result<Event> {
     };
     Ok(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
 }
+
+/// The guard reads this row back before it spawns another helper. Only a
+/// sidebar drag event carries a coordinates pair. A malformed event is left for
+/// `event` to reject.
+fn drag_row(input: &str) -> Option<&str> {
+    let (kind, coordinates) = input.split_once(':')?;
+    if kind != "mouse-drag" {
+        return None;
+    }
+    let (_, row) = coordinates.rsplit_once(':')?;
+    row.parse::<u16>().ok().map(|_| row)
+}
+
+/// `SecondClick1Pane` carries the press that tmux suppresses when two clicks
+/// land in the same pane inside its double-click window, even on another row.
+/// `DoubleClick1Pane` then adds nothing, so it maps to a sentinel the service
+/// ignores. Without the second press, a drag straight after a click is lost.
+const BINDINGS: &[(&str, &str)] = &[
+    ("MouseDown1Pane", "mouse-left"),
+    ("MouseUp1Pane", "mouse-up"),
+    ("SecondClick1Pane", "mouse-left"),
+    ("DoubleClick1Pane", "mouse-double"),
+    // The third press completes a triple click. A press that becomes a drag
+    // must still reach the sidebar, so it carries the same press input.
+    ("TripleClick1Pane", "mouse-left"),
+    ("MouseDrag1Pane", "mouse-drag"),
+    ("MouseDragEnd1Pane", "mouse-drag-end"),
+    ("MouseDown3Pane", "mouse-right"),
+    ("WheelUpPane", "wheel-up"),
+    ("WheelDownPane", "wheel-down"),
+    ("Up", "Up"),
+    ("Down", "Down"),
+    ("Enter", "Enter"),
+    ("Escape", "Escape"),
+    ("F1", "F1"),
+    ("/", "/"),
+];
 
 fn current_bindings(options: &Options) -> io::Result<HashMap<String, String>> {
     let lines = model::tmux(&options.socket, &["list-keys", "-T", "root"])?;
@@ -126,20 +189,7 @@ pub fn install(options: &Options) -> io::Result<()> {
         serde_json::from_str(&saved)?
     };
     let binary = env::current_exe()?.to_string_lossy().into_owned();
-    for (key, input) in [
-        ("MouseDown1Pane", "mouse-left"),
-        ("DoubleClick1Pane", "mouse-left"),
-        ("TripleClick1Pane", "mouse-left"),
-        ("MouseDown3Pane", "mouse-right"),
-        ("WheelUpPane", "wheel-up"),
-        ("WheelDownPane", "wheel-down"),
-        ("Up", "Up"),
-        ("Down", "Down"),
-        ("Enter", "Enter"),
-        ("Escape", "Escape"),
-        ("F1", "F1"),
-        ("/", "/"),
-    ] {
+    for &(key, input) in BINDINGS {
         install_binding(options, &binary, &current, &mut originals, key, input)?;
     }
     model::tmux(
@@ -152,6 +202,17 @@ pub fn install(options: &Options) -> io::Result<()> {
         ],
     )?;
     Ok(())
+}
+
+/// The tmux-side guard for each binding. Escape must reach the helper while a
+/// sidebar drag holds the button, even when the focused pane is the content.
+fn condition(key: &str) -> &'static str {
+    match key {
+        "MouseDrag1Pane" => "#{&&:#{@shared_sidebar},#{!=:#{mouse_y},#{@sidebar_drag_row}}}",
+        "MouseDragEnd1Pane" => "#{@sidebar_dragging}",
+        "Escape" => "#{||:#{@shared_sidebar},#{@sidebar_dragging}}",
+        _ => "#{@shared_sidebar}",
+    }
 }
 
 fn install_binding(
@@ -170,14 +231,19 @@ fn install_binding(
         originals.insert(key.into(), command.clone());
     }
     let mouse = key.contains("Pane");
-    let fallback = originals.get(key).cloned().unwrap_or_else(|| {
-        if mouse {
-            "send-keys -M".into()
-        } else {
-            format!("send-keys {}", rt::quote(key))
-        }
-    });
-    let fallback = branch_commands(&fallback);
+    let is_drag = key == "MouseDrag1Pane";
+    let default_fallback = match key {
+        "MouseDrag1Pane" => None,
+        "MouseUp1Pane" | "MouseDragEnd1Pane" | "SecondClick1Pane" | "DoubleClick1Pane"
+        | "TripleClick1Pane" => Some(POINTER_FALLBACK.to_owned()),
+        _ if mouse => Some("send-keys -M".to_owned()),
+        _ => Some(format!("send-keys {}", rt::quote(key))),
+    };
+    let fallback = originals
+        .get(key)
+        .cloned()
+        .or(default_fallback)
+        .map(|fallback| branch_commands(&fallback));
     let pane = if mouse { "#{mouse_pane}" } else { "#{pane_id}" };
     let input = if mouse {
         format!("{input}:#{{mouse_x}}:#{{mouse_y}}")
@@ -190,21 +256,55 @@ fn install_binding(
         pane,
         input
     );
-    let quoted = command
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('$', "\\$");
+    let quoted = quote_for_branch(&command);
     // The client queue must retain key order while each helper sends its event,
     // so the helper stays in the foreground. Its failure goes to the log, not
     // into the pane: a broken socket must not paint errors over the content.
     let branch = format!("run-shell \"{quoted} >/dev/null 2>&1 || true\"");
+    let branch = match key {
+        "MouseDown1Pane" => format!("set-option -s @sidebar_dragging 0 ; {branch}"),
+        "MouseDrag1Pane" => format!("set-option -s @sidebar_dragging 1 ; {branch}"),
+        "MouseDragEnd1Pane" => format!("set-option -s @sidebar_dragging 0 ; {branch}"),
+        _ => branch,
+    };
+    let condition = condition(key);
+    // A sidebar drag that stays on one row must not fall through to copy mode.
+    // A drag that leaves the sidebar must not start copy mode in the content
+    // pane. The inner branch swallows both cases. The helper still runs only for
+    // a sidebar row change.
+    let fallback = if is_drag {
+        let swallow = "set-option -s @sidebar_dragging 1";
+        let inner = format!(
+            "if-shell -F '#{{||:#{{@shared_sidebar}},#{{@sidebar_dragging}},#{{==:#{{@window_sidebar}},2}},#{{==:#{{@window_sidebar}},3}}}}' \"{swallow}\""
+        );
+        match fallback {
+            Some(original) => format!("{inner} \"{}\"", quote_for_branch(&original)),
+            None => inner,
+        }
+    } else {
+        fallback.unwrap_or_default()
+    };
     let mut args = vec!["bind-key", "-T", "root", key, "if-shell", "-F"];
     if mouse {
         args.extend(["-t", "="]);
     }
-    args.extend(["#{@shared_sidebar}", &branch, &fallback]);
+    args.push(condition);
+    args.push(&branch);
+    if !fallback.is_empty() {
+        args.push(&fallback);
+    }
     model::tmux(&options.socket, &args)?;
     Ok(())
+}
+
+/// Escape a value embedded inside a double quoted tmux command argument. The
+/// inner if-shell parses its branch a second time, so this one layer of
+/// escaping survives both parses.
+fn quote_for_branch(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
 }
 
 #[cfg(test)]
@@ -227,8 +327,48 @@ mod tests {
             panic!("mouse event expected")
         };
         assert_eq!((mouse.column, mouse.row), (5, 6));
-        assert_eq!(mouse.kind, MouseEventKind::Up(MouseButton::Left));
+        assert_eq!(mouse.kind, MouseEventKind::Down(MouseButton::Left));
+        let Event::Mouse(release) = event("mouse-up:5:6").unwrap() else {
+            panic!("mouse event expected")
+        };
+        assert_eq!(release.kind, MouseEventKind::Up(MouseButton::Left));
         assert!(event("mouse-left:invalid:11").is_err());
         assert!(event("unknown").is_err());
+    }
+    #[test]
+    fn the_second_click_restores_the_suppressed_press() {
+        let input = |key: &str| {
+            BINDINGS
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, input)| *input)
+        };
+        assert_eq!(input("MouseDown1Pane"), Some("mouse-left"));
+        assert_eq!(input("SecondClick1Pane"), Some("mouse-left"));
+        assert_eq!(input("DoubleClick1Pane"), Some("mouse-double"));
+        assert_eq!(input("TripleClick1Pane"), Some("mouse-left"));
+        assert_eq!(input("Escape"), Some("Escape"));
+        assert_eq!(
+            condition("Escape"),
+            "#{||:#{@shared_sidebar},#{@sidebar_dragging}}"
+        );
+        assert_eq!(condition("SecondClick1Pane"), "#{@shared_sidebar}");
+    }
+
+    #[test]
+    fn drag_events_keep_their_kind_and_row() {
+        let Event::Mouse(drag) = event("mouse-drag:5:6").unwrap() else {
+            panic!("mouse event expected")
+        };
+        assert_eq!(drag.kind, MouseEventKind::Drag(MouseButton::Left));
+        let Event::Mouse(end) = event("mouse-drag-end:5:6").unwrap() else {
+            panic!("mouse event expected")
+        };
+        assert_eq!(end.kind, MouseEventKind::Up(MouseButton::Left));
+        assert!(event("mouse-drag:bad:6").is_err());
+        assert_eq!(drag_row("mouse-drag:5:6"), Some("6"));
+        assert_eq!(drag_row("mouse-drag-end:5:6"), None);
+        assert_eq!(drag_row("mouse-drag:5:bad"), None);
+        assert_eq!(drag_row("mouse-left:5:6"), None);
     }
 }

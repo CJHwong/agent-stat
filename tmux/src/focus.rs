@@ -123,8 +123,10 @@ pub fn run(options: &Options, toggle: bool) -> io::Result<()> {
             fields[5] == signature,
             active,
         );
-    } else {
-        enlarge(
+    }
+    let mut focused = None;
+    if enabled {
+        focused = enlarge(
             &mut arguments,
             window,
             &panes,
@@ -135,7 +137,12 @@ pub fn run(options: &Options, toggle: bool) -> io::Result<()> {
     }
     if !arguments.is_empty() {
         keep_sidebar(&mut arguments, &panes);
-        rt::call(options, arguments)?;
+        match focused {
+            Some(pane) => guarded(options, pane, &arguments)?,
+            None => {
+                rt::call(options, arguments)?;
+            }
+        }
     }
     if toggle {
         refresh_styles(options)?;
@@ -143,19 +150,92 @@ pub fn run(options: &Options, toggle: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// A focus process starts asynchronously. A later selection can make its pane
+/// inactive before its resize runs, and the old pane would grow after the new
+/// one. Each command is guarded, and tmux checks the guard when it runs the
+/// command, so only the newest selection changes the layout.
+fn guarded(options: &Options, pane: &str, arguments: &[String]) -> io::Result<()> {
+    let mut commands = Vec::new();
+    let mut segment = Vec::new();
+    let push = |commands: &mut Vec<String>, segment: &[String]| {
+        if segment.is_empty() {
+            return;
+        }
+        if !commands.is_empty() {
+            commands.push(";".into());
+        }
+        commands.extend([
+            "if-shell".into(),
+            "-F".into(),
+            "-t".into(),
+            pane.into(),
+            "#{pane_active}".into(),
+            command_string(segment),
+        ]);
+    };
+    for argument in arguments {
+        if argument == ";" {
+            push(&mut commands, &segment);
+            segment.clear();
+        } else {
+            segment.push(argument.clone());
+        }
+    }
+    push(&mut commands, &segment);
+    rt::call(options, commands)?;
+    Ok(())
+}
+
+/// Join the argument vector into one tmux command list. Tokens go through
+/// tmux's parser a second time, so each one is quoted for that parser.
+fn command_string(arguments: &[String]) -> String {
+    arguments
+        .iter()
+        .map(|argument| {
+            if argument == ";" {
+                argument.clone()
+            } else {
+                quote_command(argument)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn quote_command(token: &str) -> String {
+    let plain = !token.is_empty()
+        && token
+            .chars()
+            .all(|letter| letter.is_ascii_alphanumeric() || "-_./:@=+%".contains(letter));
+    if plain {
+        return token.to_owned();
+    }
+    format!(
+        "\"{}\"",
+        token
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+    )
+}
+
 fn keep_sidebar(arguments: &mut Vec<String>, panes: &[Pane<'_>]) {
     let Some(sidebar) = panes.iter().find(|pane| pane.role == "1") else {
         return;
     };
-    arguments.extend([
-        ";".into(),
-        "if-shell".into(),
-        "-F".into(),
-        "-t".into(),
-        sidebar.id.into(),
-        format!("#{{!=:#{{pane_width}},{}}}", sidebar.width),
-        format!("resize-pane -t {} -x {}", sidebar.id, sidebar.width),
-    ]);
+    if !arguments.is_empty() {
+        arguments.push(";".into());
+    }
+    arguments.extend(
+        [
+            "resize-pane",
+            "-t",
+            sidebar.id,
+            "-x",
+            &sidebar.width.to_string(),
+        ]
+        .map(String::from),
+    );
 }
 
 fn restore(
@@ -181,23 +261,21 @@ fn restore(
     setting(arguments, window, "@window_sidebar_focus_panes", "");
 }
 
-fn enlarge(
+fn enlarge<'a>(
     arguments: &mut Vec<String>,
     window: &str,
-    panes: &[Pane<'_>],
+    panes: &'a [Pane<'a>],
     save: bool,
     layout: &str,
     signature: &str,
-) {
+) -> Option<&'a str> {
     let contents = panes
         .iter()
         .filter(|pane| pane.role.is_empty())
         .collect::<Vec<_>>();
-    let Some(focused) = contents.iter().find(|pane| pane.active) else {
-        return;
-    };
+    let focused = contents.iter().find(|pane| pane.active)?;
     if contents.len() < 2 {
-        return;
+        return None;
     }
     if save {
         setting(arguments, window, "@window_sidebar_focus_layout", layout);
@@ -247,5 +325,43 @@ fn enlarge(
         }
         arguments.extend(["resize-pane", "-t", focused.id, flag].map(String::from));
         arguments.push(size.max(1).to_string());
+    }
+    Some(focused.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_string;
+
+    #[test]
+    fn focus_segments_survive_the_tmux_parser() {
+        let layout = [
+            "set-option",
+            "-w",
+            "-t",
+            "@0",
+            "@window_sidebar_focus_layout",
+            "{\"V\":2,\"L\":{\"t\":\"h\"}}",
+        ]
+        .map(String::from);
+        assert_eq!(
+            command_string(&layout),
+            "set-option -w -t @0 @window_sidebar_focus_layout \"{\\\"V\\\":2,\\\"L\\\":{\\\"t\\\":\\\"h\\\"}}\""
+        );
+        let resize = ["resize-pane", "-t", "%1", "-x", "77"].map(String::from);
+        assert_eq!(command_string(&resize), "resize-pane -t %1 -x 77");
+        let signature = [
+            "set-option",
+            "-w",
+            "-t",
+            "@0",
+            "@window_sidebar_focus_panes",
+            "%0,%1,%2",
+        ]
+        .map(String::from);
+        assert_eq!(
+            command_string(&signature),
+            "set-option -w -t @0 @window_sidebar_focus_panes \"%0,%1,%2\""
+        );
     }
 }
