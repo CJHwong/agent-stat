@@ -450,6 +450,80 @@ class StreamEventsTests(unittest.TestCase):
             consumer.next("status")["titles"], {"quiet": "Imagine a tiny helper"}
         )
 
+    def quiet_rollouts(self, count):
+        """Write quiet sessions with rollout files, and return the sessions map."""
+        old = time.time() - 25 * 3600
+        profile = self.directory / ".codex"
+        rollout = profile / "sessions/2026/10/23"
+        rollout.mkdir(parents=True)
+        sessions = {}
+        for number in range(count):
+            session = f"quiet-{number}"
+            sessions[session] = {"ts": old}
+            (rollout / f"rollout-2026-10-23T00-00-00-{session}.jsonl").write_text(
+                json.dumps(
+                    {
+                        "payload": {
+                            "role": "user",
+                            "content": [{"text": f"Name {number}"}],
+                        }
+                    }
+                )
+                + "\n"
+            )
+        STREAM._FALLBACK_TITLES.clear()
+        STREAM._ROLLOUT_INDEX.clear()
+        STREAM._ROLLOUT_INDEX_AT = float("-inf")
+        self.addCleanup(STREAM._FALLBACK_TITLES.clear)
+        return sessions
+
+    def test_title_backfill_walks_the_rollout_tree_once(self):
+        sessions = self.quiet_rollouts(20)
+        walks = []
+        glob = Path.glob
+
+        def counting_walk(profile, pattern):
+            if "rollout-*" in pattern:
+                walks.append(pattern)
+            return glob(profile, pattern)
+
+        with mock.patch.object(STREAM.Path, "home", return_value=self.directory):
+            with mock.patch.object(STREAM.Path, "glob", counting_walk):
+                titles = STREAM.codex_titles(sessions, set(sessions))
+        self.assertEqual(len(walks), 1)
+        self.assertEqual(titles["quiet-0"], "Name 0")
+        self.assertEqual(titles["quiet-19"], "Name 19")
+
+    def test_title_backfill_reuses_the_rollout_index(self):
+        sessions = self.quiet_rollouts(5)
+        walks = []
+        glob = Path.glob
+
+        def counting_walk(profile, pattern):
+            if "rollout-*" in pattern:
+                walks.append(pattern)
+            return glob(profile, pattern)
+
+        with mock.patch.object(STREAM.Path, "home", return_value=self.directory):
+            with mock.patch.object(STREAM.Path, "glob", counting_walk):
+                STREAM.codex_titles(sessions, set(sessions))
+                STREAM._FALLBACK_TITLES.clear()
+                titles = STREAM.codex_titles(sessions, set(sessions))
+        self.assertEqual(len(walks), 1)
+        self.assertEqual(titles["quiet-4"], "Name 4")
+
+    def test_title_backfill_reports_progress(self):
+        sessions = self.quiet_rollouts(5)
+        reported = []
+
+        def record_progress():
+            reported.append(True)
+
+        with mock.patch.object(STREAM.Path, "home", return_value=self.directory):
+            titles = STREAM.codex_titles(sessions, set(sessions), record_progress)
+        self.assertEqual(len(reported), len(sessions))
+        self.assertEqual(titles["quiet-4"], "Name 4")
+
     def test_stream_uses_byte_offsets_and_complete_lines(self):
         first = record(message="繁體中文")
         second = record(session="second")

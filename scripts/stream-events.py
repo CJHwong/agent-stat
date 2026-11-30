@@ -277,9 +277,13 @@ def session_alive(record: dict, processes: dict) -> bool:
 
 
 _FALLBACK_TITLES: dict[str, str] = {}
+_ROLLOUT_NAME = re.compile(r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl\Z")
+_ROLLOUT_INDEX: dict[str, Path] = {}
+_ROLLOUT_INDEX_AT = float("-inf")
+_ROLLOUT_INDEX_TTL = 60.0
 
 
-def codex_titles(sessions: dict, quiet: set[str]) -> dict:
+def codex_titles(sessions: dict, quiet: set[str], progress=None) -> dict:
     profiles = set(Path.home().glob(".codex*"))
     if os.environ.get("CODEX_HOME"):
         profiles.add(Path(os.environ["CODEX_HOME"]))
@@ -296,18 +300,48 @@ def codex_titles(sessions: dict, quiet: set[str]) -> dict:
         for session, name in read_titles(path, sessions).items():
             if session not in titles or name[1] >= titles[session][1]:
                 titles[session] = name
-    for session in sessions:
-        if session in titles or session not in quiet:
-            continue
-        for profile in sorted(profiles):
-            title = rollout_title(profile, session)
+    missing = [
+        session for session in sessions if session not in titles and session in quiet
+    ]
+    if missing:
+        index = rollout_index(profiles)
+        for session in missing:
+            title = _FALLBACK_TITLES.get(session)
+            if title is None:
+                path = index.get(session)
+                if path is None:
+                    continue
+                title = rollout_title(path, session, progress)
             if title:
                 titles[session] = (title, float("-inf"))
-                break
     return {session: name[0] for session, name in titles.items()}
 
 
-def rollout_title(profile: Path, session: str) -> str | None:
+def rollout_index(profiles: set[Path]) -> dict[str, Path]:
+    """One walk of the sessions trees, keyed by the session id in the file name.
+
+    A glob per session walked a tree once per session. A machine with a few
+    thousand rollouts spent longer than the receiver watchdog allows before it
+    could send its first status frame, so the app killed the stream and the scan
+    started again. One walk serves them all. The result is reused for a short
+    while so a quiet session with no rollout does not rebuild it every heartbeat.
+    """
+    global _ROLLOUT_INDEX, _ROLLOUT_INDEX_AT
+    now = time.monotonic()
+    if now - _ROLLOUT_INDEX_AT < _ROLLOUT_INDEX_TTL:
+        return _ROLLOUT_INDEX
+    index: dict[str, Path] = {}
+    for profile in sorted(profiles):
+        for path in sorted(profile.glob("sessions/*/*/*/rollout-*.jsonl")):
+            match = _ROLLOUT_NAME.match(path.name)
+            if match:
+                index.setdefault(match.group(1), path)
+    _ROLLOUT_INDEX = index
+    _ROLLOUT_INDEX_AT = now
+    return index
+
+
+def rollout_title(path: Path, session: str, progress=None) -> str | None:
     """The first user message, when the index has no name for the session.
 
     Codex names a thread from the first prompt. An older session can miss the
@@ -317,37 +351,36 @@ def rollout_title(profile: Path, session: str) -> str | None:
     cached = _FALLBACK_TITLES.get(session)
     if cached is not None:
         return cached
-    pattern = f"sessions/*/*/*/rollout-*{session}*.jsonl"
-    for path in sorted(profile.glob(pattern)):
-        try:
-            with path.open(encoding="utf-8") as stream:
-                for line in stream:
-                    try:
-                        entry = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(entry, dict):
-                        continue
-                    payload = entry.get("payload")
-                    if not isinstance(payload, dict) or payload.get("role") != "user":
-                        continue
-                    content = payload.get("content")
-                    text = ""
-                    if isinstance(content, list):
-                        text = " ".join(
-                            part.get("text", "")
-                            for part in content
-                            if isinstance(part, dict)
-                            and isinstance(part.get("text"), str)
-                        )
-                    elif isinstance(payload.get("message"), str):
-                        text = payload["message"]
-                    text = re.sub(r"[\n\r\t]+", " ", text).strip()
-                    if text:
-                        _FALLBACK_TITLES[session] = text[:200]
-                        return _FALLBACK_TITLES[session]
-        except (OSError, UnicodeError):
-            continue
+    if progress is not None:
+        progress()
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                payload = entry.get("payload")
+                if not isinstance(payload, dict) or payload.get("role") != "user":
+                    continue
+                content = payload.get("content")
+                text = ""
+                if isinstance(content, list):
+                    text = " ".join(
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    )
+                elif isinstance(payload.get("message"), str):
+                    text = payload["message"]
+                text = re.sub(r"[\n\r\t]+", " ", text).strip()
+                if text:
+                    _FALLBACK_TITLES[session] = text[:200]
+                    return _FALLBACK_TITLES[session]
+    except (OSError, UnicodeError):
+        return None
     return None
 
 
@@ -390,8 +423,10 @@ def read_titles(path: Path, sessions: dict) -> dict:
     return titles
 
 
-def emit_status(sessions: dict) -> None:
+def emit_status(sessions: dict, progress=None) -> None:
     now = time.time()
+    if progress is not None:
+        progress()
     processes = process_snapshot()
     recent = {
         session: row
@@ -405,7 +440,9 @@ def emit_status(sessions: dict) -> None:
             "time": int(now),
             "alive": alive,
             "titles": codex_titles(
-                sessions, {session for session in sessions if session not in recent}
+                sessions,
+                {session for session in sessions if session not in recent},
+                progress,
             ),
         }
     )
@@ -443,7 +480,7 @@ def run(directory: Path, host: str, interval: float, heartbeat: float) -> None:
                 )
             sources[path.name].send_pending(sessions)
         if time.monotonic() >= next_heartbeat:
-            emit_status(sessions)
+            emit_status(sessions, report_progress if progress_requested else None)
             next_heartbeat = time.monotonic() + heartbeat
         time.sleep(interval)
 
