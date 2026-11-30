@@ -170,12 +170,10 @@ final class PanelModel: ObservableObject {
         // Two signatures. The content one says what would be drawn; the layout one says
         // what would be sized. Only the second may ask for a fitting size, so a changing
         // age, detail or tab name redraws without laying the whole panel out again.
-        let signature = built.map { group in
-            group.host + (group.connection ?? "") + group.rows.map {
-                "\($0.id)|\($0.state.rawValue)|\($0.detail)|\($0.age)|\($0.tab ?? "")|\($0.acknowledged)"
-            }.joined()
-        }.joined()
-            + "|picker:\(picker.map { "\($0.label)|\($0.tabs.map(\.id).joined(separator: ","))" } ?? "")"
+        let groupSignature = Self.contentSignature(built)
+        let pickerSignature = picker.map { "\($0.label)|\($0.tabs.map(\.id).joined(separator: ","))" } ?? ""
+        let signature = groupSignature
+            + "|picker:\(pickerSignature)"
             + "|status:\(status ?? "")"
             + "|hint:\(hint == nil ? "" : "1")"
         let layoutSignature = built.map { "\($0.host)|\($0.rows.count)|\($0.emptyMessage ?? "")" }.joined()
@@ -197,6 +195,15 @@ final class PanelModel: ObservableObject {
         if self.subtitle != subtitle { self.subtitle = subtitle }
         if emptyHint != hint { emptyHint = hint }
         return PublishResult(content: content, layout: layoutChanged)
+    }
+
+    private static func contentSignature(_ groups: [RowGroup]) -> String {
+        groups.map { group in
+            let rows = group.rows.map {
+                "\($0.id)|\($0.state.rawValue)|\($0.detail)|\($0.age)|\($0.tab ?? "")|\($0.acknowledged)"
+            }.joined()
+            return group.host + (group.connection ?? "") + rows
+        }.joined()
     }
 
     private static func includeEmptyHosts(_ groups: [RowGroup], connections: [String: String]) -> [RowGroup] {
