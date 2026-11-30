@@ -456,6 +456,9 @@ class StreamEventsTests(unittest.TestCase):
         profile = self.directory / ".codex"
         rollout = profile / "sessions/2026/10/23"
         rollout.mkdir(parents=True)
+        environment = mock.patch.dict(os.environ, {"CODEX_HOME": str(profile)})
+        environment.start()
+        self.addCleanup(environment.stop)
         sessions = {}
         for number in range(count):
             session = f"quiet-{number}"
