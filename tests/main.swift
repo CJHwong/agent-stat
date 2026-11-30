@@ -717,8 +717,8 @@ func testRouteShellSafety() {
                "and keeps every argument, itself included")
     check(FileManager.default.isExecutableFile(atPath: viaPath.path), "which is a real file")
 
-    let absolute = Jumper.executable(["/opt/homebrew/bin/tmux", "list-panes"])
-    checkEqual(absolute.path, "/opt/homebrew/bin/tmux", "an absolute command starts directly")
+    let absolute = Jumper.executable(["/usr/bin/true", "list-panes"])
+    checkEqual(absolute.path, "/usr/bin/true", "an absolute command starts directly")
     checkEqual(absolute.arguments, ["list-panes"], "without repeating the program name")
     check(FileManager.default.isExecutableFile(atPath: absolute.path), "and is a real file too")
 }
