@@ -2680,10 +2680,18 @@ fn shared_sidebar_drag_moves_a_pane_between_windows() {
         .unwrap();
     assert_ne!(moved_window, first_window);
     assert_ne!(moved_window, other_window);
+    // A hook adds the sidebar to the new window in the background, so count the other panes.
     assert_eq!(
         sandbox
-            .tmux(&["list-panes", "-t", &moved_window, "-F", "#{pane_id}"])
+            .tmux(&[
+                "list-panes",
+                "-t",
+                &moved_window,
+                "-F",
+                "#{pane_id}:#{@window_sidebar}"
+            ])
             .lines()
+            .filter(|pane| !pane.ends_with(":1"))
             .count(),
         1
     );
