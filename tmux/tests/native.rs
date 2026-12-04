@@ -2999,17 +2999,16 @@ fn shared_sidebar_escape_cancels_a_drag() {
     setup
         .client
         .send(format!("\x1b[<32;{x};{target_y}M").as_bytes());
-    setup.client.drain(Duration::from_millis(200));
-    assert_eq!(
-        sandbox.tmux(&["display-message", "-p", "#{@sidebar_dragging}"]),
-        "1"
-    );
+    let dragging = || sandbox.tmux(&["display-message", "-p", "#{@sidebar_dragging}"]);
+    setup
+        .client
+        .wait("the drag sets the drag flag", || dragging() == "1");
     setup.client.send(b"\x1b");
-    setup.client.drain(Duration::from_millis(200));
-    assert_eq!(
-        sandbox.tmux(&["display-message", "-p", "#{@sidebar_dragging}"]),
-        "0"
-    );
+    // The service clears the flag through a helper and a tmux call, after
+    // escape-time, so a fixed delay is too short on a busy machine.
+    setup
+        .client
+        .wait("escape clears the drag flag", || dragging() == "0");
     setup
         .client
         .send(format!("\x1b[<0;{x};{target_y}m").as_bytes());
@@ -4988,12 +4987,23 @@ fn monitor_polling(control: bool) {
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     fs::write(&log, "").unwrap();
-    std::thread::sleep(Duration::from_millis(1200));
-    let polls = fs::read_to_string(&log).unwrap().lines().count();
+    let polls = || fs::read_to_string(&log).unwrap().lines().count();
     if control {
-        assert!(polls <= 3, "Idle process polls: {polls}");
+        // Load only slows polling, so a fixed window bounds the idle rate.
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(polls() <= 3, "Idle process polls: {}", polls());
     } else {
-        assert!(polls >= 3, "Missing fallback polls: {polls}");
+        // Each poll starts a shell and tmux. A busy machine fits fewer of
+        // them in a fixed window, so wait for them instead.
+        let deadline = std::time::Instant::now() + SETTLE;
+        while polls() < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Missing fallback polls: {}",
+                polls()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     sandbox.tmux(&["kill-session", "-t", "monitor"]);
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
