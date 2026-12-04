@@ -26,7 +26,7 @@ If you use another prefix, substitute it for Ctrl+b.
 | Click a sidebar row | Select its window or pane. |
 | Click the chevron on a window header | Fold or unfold that window's pane rows. The header stays selected. |
 | Click an unread status dot | Mark that row seen without switching panes. |
-| Drag a sidebar row onto another row | Drag the window number to reorder windows. Drag a window body to move its only pane into the target window. A pane row swaps panes inside its window, joins another window, or, over `+ New`, breaks into its own window with the focus. A join that takes a window's last content pane closes that window. A full window refuses the join. On tmux 3.8 or later, a join into one content row or column tiles the panes in a balanced grid. The bottom line names the pending move. Escape cancels. |
+| Drag a sidebar row onto another row | Drag the window number to move that window to the dropped row. The rows in between shift one place toward the window's old row. Drag a window body to move its only pane into the target window. A pane row swaps panes inside its window, joins another window, or, over `+ New`, breaks into its own window with the focus. A join that takes a window's last content pane closes that window. A full window refuses the join. On tmux 3.8 or later, a join into one content row or column tiles the panes in a balanced grid. The bottom line names the pending move. Escape cancels. |
 | Scroll over the sidebar | Select the adjacent entry. Shared mode repeats at most once every 100 milliseconds without requiring a pause. |
 | New, Split, Rename | Create a window, choose a split direction, or name a pane. |
 | F1 or right-click | Open Actions. Escape closes the menu. |

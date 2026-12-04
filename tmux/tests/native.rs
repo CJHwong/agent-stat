@@ -2111,6 +2111,25 @@ fn shared_sidebar_drag_reorders_windows_and_keeps_native_drag() {
         "@window_sidebar_label",
         "Second window",
     ]);
+    let third = sandbox.tmux(&[
+        "new-window",
+        "-d",
+        "-t",
+        "drag:",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "sleep 3600",
+    ]);
+    let third_window = sandbox.tmux(&["display-message", "-p", "-t", &third, "#{window_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &third,
+        "@window_sidebar_label",
+        "Third window",
+    ]);
     let mut client = Client::attach(&sandbox, "drag");
     client.drain(Duration::from_millis(200));
     let sidebar = sandbox.tmux(&[
@@ -2120,9 +2139,11 @@ fn shared_sidebar_drag_reorders_windows_and_keeps_native_drag() {
         &first,
         "#{@window_sidebar_pane}",
     ]);
-    client.wait("shared sidebar lists both windows", || {
+    client.wait("shared sidebar lists every window", || {
         let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
-        capture.contains("First window") && capture.contains("Second window")
+        capture.contains("First window")
+            && capture.contains("Second window")
+            && capture.contains("Third window")
     });
     // A drag inside a content pane still reaches tmux's own copy mode. The
     // copy-mode table handles the release and leaves the mode.
@@ -2137,39 +2158,43 @@ fn shared_sidebar_drag_reorders_windows_and_keeps_native_drag() {
     let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
     let source = capture
         .lines()
-        .position(|line| line.contains("Second window"))
+        .position(|line| line.contains("First window"))
         .unwrap() as u16;
     let target = capture
         .lines()
-        .position(|line| line.contains("First window"))
+        .position(|line| line.contains("Third window"))
         .unwrap() as u16;
     let started = std::time::Instant::now();
     client.drag_repeated(&sandbox, &sidebar, source, target, 30);
-    client.wait("window drag swaps the rows", || {
+    client.wait("window drag inserts the row and shifts the rest", || {
         sandbox.tmux(&[
             "list-windows",
             "-t",
             "drag",
             "-F",
             "#{window_id}:#{window_index}",
-        ]) == format!("{second_window}:0\n{first_window}:1")
+        ]) == format!("{second_window}:0\n{third_window}:1\n{first_window}:2")
     });
     assert!(
         started.elapsed() < Duration::from_millis(300),
         "window drag took {:?}",
         started.elapsed()
     );
-    client.wait("sidebar paints the swapped window order", || {
+    client.wait("sidebar paints the moved window at the dropped row", || {
         let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
         let second_row = capture
             .lines()
             .position(|line| line.contains("Second window"));
+        let third_row = capture
+            .lines()
+            .position(|line| line.contains("Third window"));
         let first_row = capture
             .lines()
             .position(|line| line.contains("First window"));
         matches!(
-            (second_row, first_row),
-            (Some(second_row), Some(first_row)) if second_row < first_row
+            (second_row, third_row, first_row),
+            (Some(second_row), Some(third_row), Some(first_row))
+                if second_row < third_row && third_row < first_row
         )
     });
 }

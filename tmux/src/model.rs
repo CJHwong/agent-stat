@@ -433,8 +433,45 @@ pub fn swap_pane(socket: &str, source: &str, target: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub fn swap_window(socket: &str, source: &str, target: &str) -> io::Result<()> {
-    tmux(socket, &["swap-window", "-d", "-s", source, "-t", target])?;
+/// Move a window to the target row and shift the windows in between. tmux has
+/// no insert for windows, so walk the source one adjacent swap at a time in a
+/// single client call. The window keeps its id and takes the target's index.
+pub fn reorder_window(socket: &str, session: &str, source: &str, target: &str) -> io::Result<()> {
+    let rows = tmux(
+        socket,
+        &[
+            "list-windows",
+            "-t",
+            session,
+            "-F",
+            "#{window_index}\t#{window_id}",
+        ],
+    )?;
+    let mut order = rows
+        .lines()
+        .filter_map(|row| row.split_once('\t'))
+        .collect::<Vec<_>>();
+    order.sort_by_key(|(index, _)| index.parse::<u32>().unwrap_or(u32::MAX));
+    let (Some(source_at), Some(target_at)) = (
+        order.iter().position(|(_, id)| *id == source),
+        order.iter().position(|(_, id)| *id == target),
+    ) else {
+        return Ok(());
+    };
+    if source_at == target_at {
+        return Ok(());
+    }
+    let step: isize = if source_at < target_at { 1 } else { -1 };
+    let mut arguments = Vec::new();
+    let mut position = source_at;
+    while position != target_at {
+        let neighbor = order[(position as isize + step) as usize].1;
+        arguments.extend(["swap-window", "-d", "-s", source, "-t", neighbor]);
+        arguments.push(";");
+        position = (position as isize + step) as usize;
+    }
+    arguments.pop();
+    tmux(socket, &arguments)?;
     Ok(())
 }
 

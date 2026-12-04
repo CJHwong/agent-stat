@@ -1090,7 +1090,12 @@ fn drag_drop(
             model::swap_pane(&options.socket, &drag.source.pane, &pane)?;
         }
         Move::Window { window } => {
-            model::swap_window(&options.socket, &drag.source.window, &window)?;
+            model::reorder_window(
+                &options.socket,
+                &options.session,
+                &drag.source.window,
+                &window,
+            )?;
         }
         Move::Join { window } => {
             view.collapsed.remove(&window);
