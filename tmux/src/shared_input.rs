@@ -78,7 +78,7 @@ pub(crate) fn event(input: &str) -> io::Result<Event> {
             "mouse-up" => MouseEventKind::Up(MouseButton::Left),
             "mouse-drag" => MouseEventKind::Drag(MouseButton::Left),
             "mouse-drag-end" => MouseEventKind::Up(MouseButton::Left),
-            "mouse-right" => MouseEventKind::Down(MouseButton::Right),
+            "mouse-right" => MouseEventKind::Up(MouseButton::Right),
             "wheel-up" => MouseEventKind::ScrollUp,
             "wheel-down" => MouseEventKind::ScrollDown,
             _ => return Err(io::Error::other("Unknown mouse event")),
@@ -130,7 +130,9 @@ const BINDINGS: &[(&str, &str)] = &[
     ("TripleClick1Pane", "mouse-left"),
     ("MouseDrag1Pane", "mouse-drag"),
     ("MouseDragEnd1Pane", "mouse-drag-end"),
-    ("MouseDown3Pane", "mouse-right"),
+    // The menu opens on the release. A press-bound menu closes on the release
+    // that follows it, before the pointer can reach an item.
+    ("MouseUp3Pane", "mouse-right"),
     ("WheelUpPane", "wheel-up"),
     ("WheelDownPane", "wheel-down"),
     ("Up", "Up"),
@@ -332,6 +334,10 @@ mod tests {
             panic!("mouse event expected")
         };
         assert_eq!(release.kind, MouseEventKind::Up(MouseButton::Left));
+        let Event::Mouse(right) = event("mouse-right:5:6").unwrap() else {
+            panic!("mouse event expected")
+        };
+        assert_eq!(right.kind, MouseEventKind::Up(MouseButton::Right));
         assert!(event("mouse-left:invalid:11").is_err());
         assert!(event("unknown").is_err());
     }
@@ -347,6 +353,7 @@ mod tests {
         assert_eq!(input("SecondClick1Pane"), Some("mouse-left"));
         assert_eq!(input("DoubleClick1Pane"), Some("mouse-double"));
         assert_eq!(input("TripleClick1Pane"), Some("mouse-left"));
+        assert_eq!(input("MouseUp3Pane"), Some("mouse-right"));
         assert_eq!(input("Escape"), Some("Escape"));
         assert_eq!(
             condition("Escape"),

@@ -871,7 +871,7 @@ fn live_mouse(
         MouseEventKind::Down(MouseButton::Left) => {
             live_press(view, options, event, (width, height))
         }
-        MouseEventKind::Down(MouseButton::Right) => live_menu(view, options, event, height),
+        MouseEventKind::Up(MouseButton::Right) => live_menu(view, options, event, height),
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
             view.move_selection(if event.kind == MouseEventKind::ScrollDown {
                 1

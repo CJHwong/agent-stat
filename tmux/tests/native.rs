@@ -2200,6 +2200,72 @@ fn shared_sidebar_drag_reorders_windows_and_keeps_native_drag() {
 }
 
 #[test]
+fn shared_sidebar_right_click_keeps_the_menu_after_the_release() {
+    let sandbox = Sandbox::new();
+    success(
+        Command::new(binary())
+            .args([
+                "install",
+                "--shared",
+                "--home",
+                sandbox.root.to_str().unwrap(),
+                "--apply",
+            ])
+            .output()
+            .unwrap(),
+    );
+    sandbox.start("right", "sleep 3600");
+    sandbox.tmux(&[
+        "source-file",
+        sandbox
+            .root
+            .join(".config/tmux/window-sidebar.conf")
+            .to_str()
+            .unwrap(),
+    ]);
+    let first = sandbox.tmux(&["display-message", "-p", "-t", "right:", "#{pane_id}"]);
+    sandbox.tmux(&[
+        "set-option",
+        "-p",
+        "-t",
+        &first,
+        "@window_sidebar_label",
+        "First window",
+    ]);
+    success(sandbox.command("right", "enable").output().unwrap());
+    let mut client = Client::attach(&sandbox, "right");
+    client.drain(Duration::from_millis(200));
+    let sidebar = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &first,
+        "#{@window_sidebar_pane}",
+    ]);
+    client.wait("shared sidebar lists the window", || {
+        sandbox
+            .tmux(&["capture-pane", "-p", "-t", &sidebar])
+            .contains("First window")
+    });
+    let capture = sandbox.tmux(&["capture-pane", "-p", "-t", &sidebar]);
+    let row = capture
+        .lines()
+        .position(|line| line.contains("First window"))
+        .unwrap() as u16;
+    client.click(&sandbox, &sidebar, 1, row, true);
+    client.expect("View full command");
+    client.motion(&sandbox, &sidebar, (1, row + 1));
+    client.send(b"c");
+    client.wait("the menu survives the release and runs New window", || {
+        sandbox
+            .tmux(&["list-windows", "-t", "right", "-F", "#{window_id}"])
+            .lines()
+            .count()
+            == 2
+    });
+}
+
+#[test]
 fn shared_sidebar_drag_reorders_panes_inside_a_window() {
     let sandbox = Sandbox::new();
     success(
@@ -3313,6 +3379,12 @@ impl Client {
             )
             .as_bytes(),
         );
+    }
+    /// A pointer move with no button held. tmux reports motion with the
+    /// release bit, and a menu must only highlight on it, never close.
+    fn motion(&mut self, sandbox: &Sandbox, pane: &str, at: (u16, u16)) {
+        let (left, top) = self.origin(sandbox, pane);
+        self.send(format!("\x1b[<35;{};{}M", left + at.0 + 1, top + at.1 + 1).as_bytes());
     }
     fn press_motion(&mut self, sandbox: &Sandbox, pane: &str, from: (u16, u16), to: (u16, u16)) {
         let (left, top) = self.origin(sandbox, pane);
