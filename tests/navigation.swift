@@ -289,7 +289,7 @@ func testAttachRouteFallsBackToSSHOnlyWhenUnavailable() {
     withTempDir { directory in
         let ssh = directory.appendingPathComponent("ssh")
         try "#!/bin/sh\necho ssh\nexec /bin/sh -c \"printf '%s\\n' $*\"\n".write(to: ssh, atomically: true, encoding: .utf8)
-        let mosh = directory.appendingPathComponent("mosh-tc")
+        let mosh = directory.appendingPathComponent("mosh-tailcat")
         try "#!/bin/sh\necho mosh\nprintf '%s\\n' \"$@\"\nexit \"$(cat \"$0.status\")\"\n"
             .write(to: mosh, atomically: true, encoding: .utf8)
         for tool in [ssh, mosh] {
@@ -319,21 +319,30 @@ func testAttachRouteFallsBackToSSHOnlyWhenUnavailable() {
     }
 }
 
-/// A tab that runs mosh-tc to the route host is that host's tab, like an ssh tab.
-func testRouteTabCountsMoshTerminals() {
-    print("navigation: a tab running mosh-tc to the host counts as the host's tab")
+/// A tab that runs the route's attach program to the route host is that host's tab, like an
+/// ssh tab. The program comes from the route, so a renamed program needs only a route change.
+func testRouteTabCountsAttachTerminals() {
+    print("navigation: a tab running the route's attach program to the host counts as the host's tab")
     let processes = """
-    ttys004  /opt/homebrew/Cellar/python/Python /Users/you/.local/bin/mosh-tc office -- tmux attach-session
+    ttys004  /opt/homebrew/Cellar/python/Python /Users/you/.local/bin/mosh-tailcat office -- tmux attach-session
     ttys004  mosh-client 127.0.0.1 60123
-    ttys005  /usr/bin/python3 /Users/you/.local/bin/mosh-tc laptop
+    ttys005  /usr/bin/python3 /Users/you/.local/bin/mosh-tailcat laptop
     ttys006  ssh office
-    ttys006  /usr/bin/python3 /Users/you/.local/bin/mosh-tc proxy office
-    ttys007  vim mosh-tc
+    ttys006  /usr/bin/python3 /Users/you/.local/bin/mosh-tailcat proxy office
+    ttys007  vim mosh-tailcat
+    ttys008  /usr/bin/python3 /Users/you/.local/bin/mosh-old office
     """
-    checkEqual(Jumper.ttysRunningSSH(to: "office", in: processes), ["/dev/ttys004", "/dev/ttys006"],
-               "mosh-tc to the host counts, and its proxy role inside an ssh tab does not change that")
-    checkEqual(Jumper.ttysRunningSSH(to: "laptop", in: processes), ["/dev/ttys005"],
-               "mosh-tc to another host counts only for that host")
+    checkEqual(Jumper.ttysRunningSSH(to: "office", in: processes, attachProgram: "mosh-tailcat"),
+               ["/dev/ttys004", "/dev/ttys006"],
+               "the attach program to the host counts, and its proxy role inside an ssh tab does not change that")
+    checkEqual(Jumper.ttysRunningSSH(to: "laptop", in: processes, attachProgram: "mosh-tailcat"), ["/dev/ttys005"],
+               "the attach program to another host counts only for that host")
+    checkEqual(Jumper.ttysRunningSSH(to: "office", in: processes), ["/dev/ttys006"],
+               "a route without an attach program counts ssh tabs only")
+    let json = #"{"peer": {"tab": "office", "attach": ["/Users/you/.local/bin/mosh-tailcat", "office"]}, "plain": {"tab": "x"}}"#
+    let routes = try? Routes.decode(Data(json.utf8))
+    checkEqual(routes?.route(for: "peer")?.attachProgram, "mosh-tailcat", "the attach program is the file name of its first argument")
+    checkEqual(routes?.route(for: "plain")?.attachProgram, nil, "a route without attach has no attach program")
 }
 
 func testNavigationNeedsLiveRemoteStatus() {
