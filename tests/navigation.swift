@@ -282,6 +282,60 @@ func testAttachCommandSurvivesBothShells() {
     }
 }
 
+/// A route can name a separate argv for a new tab, such as mosh. It runs first, and the ssh
+/// command runs only when it exits 69, which means it could not set up a session.
+func testAttachRouteFallsBackToSSHOnlyWhenUnavailable() {
+    print("navigation: a new tab uses the attach argv and falls back to ssh only on exit 69")
+    withTempDir { directory in
+        let ssh = directory.appendingPathComponent("ssh")
+        try "#!/bin/sh\necho ssh\nexec /bin/sh -c \"printf '%s\\n' $*\"\n".write(to: ssh, atomically: true, encoding: .utf8)
+        let mosh = directory.appendingPathComponent("mosh-tc")
+        try "#!/bin/sh\necho mosh\nprintf '%s\\n' \"$@\"\nexit \"$(cat \"$0.status\")\"\n"
+            .write(to: mosh, atomically: true, encoding: .utf8)
+        for tool in [ssh, mosh] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        }
+        let json = #"{"peer": {"tmux": ["\#(ssh.path)", "-T", "office", "tmux"], "attach": ["\#(mosh.path)", "office", "--", "tmux"]}}"#
+        let route = try Routes.decode(Data(json.utf8)).route(for: "peer")!
+        let target = AttachTarget(session: "$3", name: "work", pane: "%1", argv: route.argv,
+                                  prefix: ["-L", "it's here"], route: route, host: "peer")
+        let status = URL(fileURLWithPath: mosh.path + ".status")
+        let arguments = "office\n--\ntmux\n-L\nit's here\nattach-session\n-t\n$3\n"
+
+        try "0".write(to: status, atomically: true, encoding: .utf8)
+        var run = CommandRunner.run("/bin/sh", ["-c", Jumper.attachCommand(target)])
+        checkEqual(run.output, "mosh\n" + arguments, "the attach argv receives each argument whole, unquoted")
+        checkEqual(run.status, 0, "a session that ends normally ends the tab")
+
+        try "3".write(to: status, atomically: true, encoding: .utf8)
+        run = CommandRunner.run("/bin/sh", ["-c", Jumper.attachCommand(target)])
+        checkEqual(run.output, "mosh\n" + arguments, "any other failure does not start ssh")
+        checkEqual(run.status, 3, "the attach status reaches the tab")
+
+        try "69".write(to: status, atomically: true, encoding: .utf8)
+        run = CommandRunner.run("/bin/sh", ["-c", Jumper.attachCommand(target)])
+        checkEqual(run.output, "mosh\n" + arguments + "ssh\n-t\noffice\ntmux\n-L\nit's here\nattach-session\n-t\n$3\n",
+                   "exit 69 falls back to ssh with a terminal")
+    }
+}
+
+/// A tab that runs mosh-tc to the route host is that host's tab, like an ssh tab.
+func testRouteTabCountsMoshTerminals() {
+    print("navigation: a tab running mosh-tc to the host counts as the host's tab")
+    let processes = """
+    ttys004  /opt/homebrew/Cellar/python/Python /Users/you/.local/bin/mosh-tc office -- tmux attach-session
+    ttys004  mosh-client 127.0.0.1 60123
+    ttys005  /usr/bin/python3 /Users/you/.local/bin/mosh-tc laptop
+    ttys006  ssh office
+    ttys006  /usr/bin/python3 /Users/you/.local/bin/mosh-tc proxy office
+    ttys007  vim mosh-tc
+    """
+    checkEqual(Jumper.ttysRunningSSH(to: "office", in: processes), ["/dev/ttys004", "/dev/ttys006"],
+               "mosh-tc to the host counts, and its proxy role inside an ssh tab does not change that")
+    checkEqual(Jumper.ttysRunningSSH(to: "laptop", in: processes), ["/dev/ttys005"],
+               "mosh-tc to another host counts only for that host")
+}
+
 func testNavigationNeedsLiveRemoteStatus() {
     print("navigation: a remote pane is trusted only while its machine reports status")
     var session = Session(key: SessionKey(host: "peer", id: "run"))
