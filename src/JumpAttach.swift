@@ -64,7 +64,7 @@ extension Jumper {
         return .done(message: nil)
     }
 
-    /// The exit status mosh-tc uses when it could not set up a session (sysexits EX_UNAVAILABLE).
+    /// The exit status mosh-tailcat uses when it could not set up a session (sysexits EX_UNAVAILABLE).
     static let attachUnavailable = 69
 
     /// The command line a new tab runs. A route goes through ssh, so the remote half is
@@ -89,22 +89,38 @@ extension Jumper {
 
     /// The program and the tmux arguments, quoted for this shell. Through ssh, the tmux
     /// arguments are quoted once more for the other machine's shell. Any other program,
-    /// such as mosh-tc, receives them whole and quotes them itself.
+    /// such as mosh-tailcat, receives them whole and quotes them itself.
     private static func commandLine(_ argv: [String], _ arguments: [String]) -> String {
         let throughShell = argv.contains { ($0 as NSString).lastPathComponent == "ssh" }
         let remote = throughShell ? arguments.map(shellQuoted) : arguments
         return (argv + remote).map(shellQuoted).joined(separator: " ")
     }
 
-    /// The host a mosh-tc command line opens a session on, so a tab that `attach` opened
-    /// counts as the host's tab. Its proxy role, which ssh starts inside an ssh tab, names
-    /// the host after the word proxy.
-    static func moshDestination(_ argv: [String]) -> String? {
-        guard let start = argv.firstIndex(where: { ($0 as NSString).lastPathComponent == "mosh-tc" }) else {
+    /// The host a command line of the route's attach program opens a session on, so a tab
+    /// that `attach` opened counts as the host's tab. A proxy role, which mosh-tailcat runs
+    /// inside an ssh tab, names the host after the word proxy.
+    static func attachDestination(_ argv: [String], program: String) -> String? {
+        guard let start = argv.firstIndex(where: { ($0 as NSString).lastPathComponent == program }) else {
             return nil
         }
         let rest = argv.dropFirst(start + 1)
         return rest.first == "proxy" ? rest.dropFirst().first : rest.first
+    }
+
+    /// Terminals with an ssh process, or one of the route's attach program, to the destination,
+    /// from `ps -A -o tty=,command=`.
+    static func ttysRunningSSH(to destination: String, in processes: String,
+                               attachProgram: String? = nil) -> Set<String> {
+        var terminals: Set<String> = []
+        for line in processes.split(separator: "\n") {
+            let words = line.split(separator: " ").map(String.init)
+            guard words.count > 1, words[0].hasPrefix("tty") else { continue }
+            let command = Array(words.dropFirst())
+            let attached = attachProgram.map { attachDestination(command, program: $0) == destination } ?? false
+            guard sshDestination(command) == destination || attached else { continue }
+            terminals.insert("/dev/" + words[0])
+        }
+        return terminals
     }
 
     static func shellQuoted(_ text: String) -> String {

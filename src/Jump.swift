@@ -259,12 +259,13 @@ enum Jumper {
         // after the host. Raising it would show this machine as if it were the other.
         guard !found.isEmpty, let destination = sshDestination(route.argv) else { return found }
         let processes = run("/bin/ps", ["-A", "-o", "tty=,command="]).output
-        return runningSSH(found, destination: destination, processes: processes)
+        return runningSSH(found, destination: destination, processes: processes, attachProgram: route.attachProgram)
     }
 
     /// Keep only the tabs whose terminal runs ssh to the destination.
-    static func runningSSH(_ tabs: [GhosttyTab], destination: String, processes: String) -> [GhosttyTab] {
-        let terminals = ttysRunningSSH(to: destination, in: processes)
+    static func runningSSH(_ tabs: [GhosttyTab], destination: String, processes: String,
+                           attachProgram: String? = nil) -> [GhosttyTab] {
+        let terminals = ttysRunningSSH(to: destination, in: processes, attachProgram: attachProgram)
         return tabs.filter { terminals.contains($0.tty) }
     }
 
@@ -283,19 +284,6 @@ enum Jumper {
             index += 1
         }
         return nil
-    }
-
-    /// Terminals with an ssh or mosh-tc process to the destination, from `ps -A -o tty=,command=`.
-    static func ttysRunningSSH(to destination: String, in processes: String) -> Set<String> {
-        var terminals: Set<String> = []
-        for line in processes.split(separator: "\n") {
-            let words = line.split(separator: " ").map(String.init)
-            guard words.count > 1, words[0].hasPrefix("tty") else { continue }
-            let command = Array(words.dropFirst())
-            guard sshDestination(command) == destination || moshDestination(command) == destination else { continue }
-            terminals.insert("/dev/" + words[0])
-        }
-        return terminals
     }
 
     /// Split a route's argv into the program to start and its arguments.

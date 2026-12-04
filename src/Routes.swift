@@ -24,9 +24,9 @@ struct Route: Decodable {
     /// The argv that reaches tmux there from a terminal, for a new tab. The panel
     /// appends the tmux subcommand, as for `tmux`. Optional: without it a new tab
     /// runs the `tmux` argv with a terminal requested. With it, that ssh command
-    /// still runs when this one exits 69, which mosh-tc uses for "no session".
+    /// still runs when this one exits 69, which mosh-tailcat uses for "no session".
     ///
-    ///   ["/Users/you/.local/bin/mosh-tc", "laptop", "--", "/opt/homebrew/bin/tmux"]
+    ///   ["/Users/you/.local/bin/mosh-tailcat", "laptop", "--", "/opt/homebrew/bin/tmux"]
     ///
     /// Name the program by full path: Ghostty starts a tab with only the system PATH.
     private let attach: [String]?
@@ -39,6 +39,12 @@ struct Route: Decodable {
     var attachArgv: [String]? {
         guard let attach, !attach.isEmpty else { return nil }
         return attach
+    }
+
+    /// The file name of the program `attach` runs. A terminal running it to the route's
+    /// host is that host's tab, so a renamed program needs only a route change.
+    var attachProgram: String? {
+        attachArgv.map { ($0[0] as NSString).lastPathComponent }
     }
 
     func command(_ arguments: [String]) -> [String] {
