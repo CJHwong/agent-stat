@@ -231,8 +231,13 @@ fn item(items: &mut Vec<String>, label: &str, key: &str, command: String) {
 fn menu(options: &Options, entry: &Entry, split_only: bool) -> io::Result<()> {
     let cwd = field(options, &entry.pane, "#{pane_current_path}")?;
     let pane = &entry.pane;
+    // A helper opens this menu, not a key event, so tmux would mark it
+    // no-mouse and the first pointer move would close it. -M keeps mouse
+    // handling on. The menu opens on the right-button release, so no release
+    // follows that could activate an item.
     let mut args = vec![
         "display-menu".into(),
+        "-M".into(),
         "-c".into(),
         rt::client(options, &entry.window)?,
         "-t".into(),
