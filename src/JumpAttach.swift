@@ -64,11 +64,16 @@ extension Jumper {
         return .done(message: nil)
     }
 
+    /// The exit status mosh-tc uses when it could not set up a session (sysexits EX_UNAVAILABLE).
+    static let attachUnavailable = 69
+
     /// The command line a new tab runs. A route goes through ssh, so the remote half is
-    /// quoted once for the other machine's shell and once more for this one.
+    /// quoted once for the other machine's shell and once more for this one. A route's
+    /// `attach` argv runs first, and the ssh command runs only when it exits 69: any
+    /// other status is the end of a session, and a second session would surprise.
     static func attachCommand(_ target: AttachTarget) -> String {
         let attach = target.prefix + ["attach-session", "-t", target.session]
-        guard target.route != nil else { return (target.argv + attach).map(shellQuoted).joined(separator: " ") }
+        guard let route = target.route else { return (target.argv + attach).map(shellQuoted).joined(separator: " ") }
         var argv = target.argv
         // The route asks for no terminal. Attaching needs one.
         if let index = argv.firstIndex(of: "-T") {
@@ -76,9 +81,30 @@ extension Jumper {
         } else if let index = argv.firstIndex(where: { ($0 as NSString).lastPathComponent == "ssh" }) {
             argv.insert("-t", at: index + 1)
         }
+        let overSSH = commandLine(argv, attach)
+        guard let preferred = route.attachArgv else { return overSSH }
+        let code = attachUnavailable
+        return "\(commandLine(preferred, attach)); code=$?; [ $code -eq \(code) ] && exec \(overSSH); exit $code"
+    }
+
+    /// The program and the tmux arguments, quoted for this shell. Through ssh, the tmux
+    /// arguments are quoted once more for the other machine's shell. Any other program,
+    /// such as mosh-tc, receives them whole and quotes them itself.
+    private static func commandLine(_ argv: [String], _ arguments: [String]) -> String {
         let throughShell = argv.contains { ($0 as NSString).lastPathComponent == "ssh" }
-        let remote = throughShell ? attach.map(shellQuoted) : attach
+        let remote = throughShell ? arguments.map(shellQuoted) : arguments
         return (argv + remote).map(shellQuoted).joined(separator: " ")
+    }
+
+    /// The host a mosh-tc command line opens a session on, so a tab that `attach` opened
+    /// counts as the host's tab. Its proxy role, which ssh starts inside an ssh tab, names
+    /// the host after the word proxy.
+    static func moshDestination(_ argv: [String]) -> String? {
+        guard let start = argv.firstIndex(where: { ($0 as NSString).lastPathComponent == "mosh-tc" }) else {
+            return nil
+        }
+        let rest = argv.dropFirst(start + 1)
+        return rest.first == "proxy" ? rest.dropFirst().first : rest.first
     }
 
     static func shellQuoted(_ text: String) -> String {

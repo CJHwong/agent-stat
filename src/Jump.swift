@@ -285,13 +285,14 @@ enum Jumper {
         return nil
     }
 
-    /// Terminals with an ssh process to the destination, from `ps -A -o tty=,command=`.
+    /// Terminals with an ssh or mosh-tc process to the destination, from `ps -A -o tty=,command=`.
     static func ttysRunningSSH(to destination: String, in processes: String) -> Set<String> {
         var terminals: Set<String> = []
         for line in processes.split(separator: "\n") {
             let words = line.split(separator: " ").map(String.init)
-            guard words.count > 1, words[0].hasPrefix("tty"),
-                  sshDestination(Array(words.dropFirst())) == destination else { continue }
+            guard words.count > 1, words[0].hasPrefix("tty") else { continue }
+            let command = Array(words.dropFirst())
+            guard sshDestination(command) == destination || moshDestination(command) == destination else { continue }
             terminals.insert("/dev/" + words[0])
         }
         return terminals

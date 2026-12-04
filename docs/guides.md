@@ -112,6 +112,12 @@ repo:
   still selects on the other machine, then says where.
 - The tmux route reuses one SSH connection for the few commands in a click.
   Keep `ControlPath` and `ControlPersist` set, or every command pays a new handshake.
+- `attach` is optional. It is the argument array a new tab runs to attach to a session there,
+  for example mosh: `["/Users/you/.local/bin/mosh-tc", "laptop", "--", "/opt/homebrew/bin/tmux"]`.
+  Name the program by full path, because Ghostty starts the tab with only the system PATH. The panel appends
+  the tmux subcommand unquoted, because mosh-tc quotes it for the other shell. When that command
+  exits 69, which mosh-tc uses for "could not set up a session", the tab runs the `tmux` route
+  over ssh instead. A tab running mosh-tc to the host counts as that host's tab.
 
 A route file is read on every click, so navigation changes take effect at once.
 It lives outside synced folders because its tab names belong to this machine.

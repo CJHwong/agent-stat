@@ -143,6 +143,7 @@ Routes use exact host names as keys. Each route can contain these independent fi
 | `events` | An argument array that starts the remote stream helper. Optional. |
 | `tmux` | An argument array that reaches remote tmux for navigation. Optional. |
 | `tab` | A Ghostty tab title substring for navigation. Optional. |
+| `attach` | An argument array that reaches remote tmux from a new tab, such as `["/Users/you/.local/bin/mosh-tc", "laptop", "--", "/opt/homebrew/bin/tmux"]`. Optional. Name the program by full path. Exit status 69 falls back to the `tmux` command over ssh. |
 
 An `events` command does not require a `tmux` command.
 The app never derives one from the other.
