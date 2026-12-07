@@ -103,6 +103,9 @@ final class RemoteCache {
                 let bytes = try JSONEncoder().encode(titles)
                 try bytes.write(to: directory.appendingPathComponent("titles.json"), options: .atomic)
             }
+            if let time = frame.time, let alive = frame.alive {
+                try RemoteLiveness(time: time, alive: alive).save(in: directory)
+            }
             return false
         default: throw StreamError.invalid("unknown stream frame: \(frame.type)")
         }
@@ -145,5 +148,22 @@ final class RemoteCache {
             throw error
         }
         return true
+    }
+}
+
+/// The last liveness answer from a remote host. The stream keeps it beside the cached
+/// logs, so `--render` can draw the panel the live app shows without its own stream.
+struct RemoteLiveness: Codable {
+    let time: Int
+    let alive: [String: Bool]
+
+    func save(in directory: URL) throws {
+        let bytes = try JSONEncoder().encode(self)
+        try bytes.write(to: directory.appendingPathComponent("alive.json"), options: .atomic)
+    }
+
+    static func cached(in directory: URL) -> RemoteLiveness? {
+        guard let bytes = try? Data(contentsOf: directory.appendingPathComponent("alive.json")) else { return nil }
+        return try? JSONDecoder().decode(RemoteLiveness.self, from: bytes)
     }
 }

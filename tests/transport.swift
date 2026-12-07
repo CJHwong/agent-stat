@@ -93,6 +93,8 @@ func testTransportHandshake() {
         let status = try transportFrame(["type": "status", "time": 100,
                                          "alive": ["first": true]])
         checkEqual(try cache.accept(status), false, "status appends no records")
+        checkEqual(RemoteLiveness.cached(in: directory)?.alive["first"], true, "status caches remote liveness")
+        checkEqual(RemoteLiveness.cached(in: directory)?.time, 100, "cached liveness keeps the remote time")
         let request = try transportRequest(cache)
         let namedStatus = try transportFrame(["type": "status", "time": 100,
             "alive": ["first": true], "titles": ["first": "Quiet name"]])
