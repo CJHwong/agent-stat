@@ -6,7 +6,8 @@ The [terminal reference](../tmux/docs/reference.md) covers tmux controls, status
 ## What a row shows
 
 Rows are grouped by the machine that wrote them, this machine first. Inside a group, rows
-that need you sort to the top.
+that need you (red or orange) sort to the top, then work in flight, then everything else:
+rows you cleared, rows whose process is gone, and finished rows. Each rank is newest first.
 
 | State | Means |
 |---|---|
