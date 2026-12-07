@@ -305,16 +305,16 @@ final class SessionStore {
         }
     }
 
-    /// Rows for the panel: what needs you first, then what is working, then what
-    /// is finished. Within a group, most recent first.
+    /// Rows for the panel: what needs you first, then what is working, then the
+    /// rest. Within a rank, most recent first.
     func visible(now: Int) -> [Session] {
         pruneAcknowledgements(now: now)
         pruneDismissals(now: now)
         return sessions.values
             .filter { shouldShow($0, now: now) }
             .sorted { lhs, rhs in
-                let left = Self.rank(lhs)
-                let right = Self.rank(rhs)
+                let left = rank(lhs)
+                let right = rank(rhs)
                 if left != right { return left < right }
                 return lhs.lastTs > rhs.lastTs
             }
@@ -368,16 +368,12 @@ final class SessionStore {
         }
     }
 
-    private static func rank(_ session: Session) -> Int {
-        // Work in flight sorts with work in flight, whoever is doing it, because a
-        // row that is not waiting on you must not sit above one that is.
-        if session.isBusy { return 2 }
-        switch session.state {
-        case .waiting, .failed: return 0
-        case .idle: return 1
-        case .running, .starting: return 2
-        case .interrupted: return 3
-        case .ended: return 4
-        }
+    /// The rank follows the dot: red or orange, then green, then the rest. A row
+    /// you cleared, a ready one, or one whose process is gone asks nothing of you,
+    /// so it sorts below work in flight.
+    private func rank(_ session: Session) -> Int {
+        if needsAttention(session) { return 0 }
+        if session.isBusy, !session.vanishedWithoutEnd { return 1 }
+        return 2
     }
 }

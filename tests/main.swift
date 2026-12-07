@@ -109,6 +109,23 @@ func testUnknownAndMalformed() {
     checkEqual(store.sessions.count, 1, "record without a session id ignored")
 }
 
+/// A row ranks by what it asks of you now. A cleared row or a dead one asks
+/// nothing, so it sorts below work in flight.
+func testOrderingByAttention() {
+    print("ordering: needs you, then working, then the rest")
+    let store = SessionStore(localHost: HOST)
+    store.apply(decode(#"{"ts":100,"event":"Stop","session":"red","agent_pid":1,"message":"m"}"#), host: HOST)
+    store.apply(decode(#"{"ts":101,"event":"PreToolUse","session":"run","agent_pid":2,"tool":"Bash"}"#), host: HOST)
+    store.apply(decode(#"{"ts":102,"event":"Stop","session":"cleared","agent_pid":3,"message":"m"}"#), host: HOST)
+    store.apply(decode(#"{"ts":103,"event":"Stop","session":"gone","agent_pid":4,"message":"m"}"#), host: HOST)
+    store.apply(decode(#"{"ts":99,"event":"StopFailure","session":"failed","agent_pid":5}"#), host: HOST)
+    store.apply(decode(#"{"ts":98,"event":"SessionStart","session":"ready","agent_pid":6}"#), host: HOST)
+    store.acknowledge(SessionKey(host: HOST, id: "cleared"), now: 104)
+    store.reapLocal(now: 105) { pid, _ in pid != 4 }
+    checkEqual(store.visible(now: 105).map(\.key.id), ["red", "failed", "run", "gone", "cleared", "ready"],
+               "needs you first, then working, then cleared, dead and ready rows by recency")
+}
+
 func testOrderingAndWindow() {
     print("ordering and visibility window")
     let store = SessionStore(localHost: HOST)
@@ -369,6 +386,7 @@ testStateMachine()
 testIdempotence()
 testUnknownAndMalformed()
 testOrderingAndWindow()
+testOrderingByAttention()
 testLiveness()
 testReaderFileName()
 testReaderPartialLineAndReplacement()
