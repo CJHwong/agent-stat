@@ -98,6 +98,7 @@ if let index = arguments.firstIndex(of: "--plan-jump") {
     // so the render gets an opaque background to sit on.
     let view = PanelView(model: model, scrolls: false)
         .background(Color(nsColor: .windowBackgroundColor))
+        .environment(\.offscreenRender, true)
     let renderer = ImageRenderer(content: view)
     renderer.scale = 2
     guard let image = renderer.nsImage,
