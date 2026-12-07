@@ -58,11 +58,16 @@ if let index = arguments.firstIndex(of: "--plan-jump") {
     static func render(to path: String) {
     let now = Int(Date().timeIntervalSince1970)
     let store = SessionStore(localHost: Paths.localHostName())
+    let memory = PanelMemory.load()
+    store.restore(dismissed: memory.dismissed, acknowledged: memory.acknowledged,
+                  dismissedPositions: memory.dismissedPositions,
+                  acknowledgedPositions: memory.acknowledgedPositions)
     let reader = EventReader()
     for item in reader.poll(directory: Paths.hostsDirectory) {
         store.apply(item.record, host: item.host, position: item.position)
     }
     let remotes = Routes.load().streams.keys.filter { $0 != Paths.localHostName() }
+    var connections = Dictionary(uniqueKeysWithValues: remotes.map { ($0, "offline") })
     for host in remotes where !host.contains("/") && host != "." && host != ".." {
         let directory = Paths.eventsDirectory.appendingPathComponent("remote")
             .appendingPathComponent(host).appendingPathComponent("hosts")
@@ -70,6 +75,12 @@ if let index = arguments.firstIndex(of: "--plan-jump") {
             store.apply(item.record, host: host, position: item.position)
         }
         store.applyTitles(CodexTitles.cached(in: directory), host: host)
+        // The live app saves each status answer. An answer older than the stream
+        // watchdog means no live stream, so the host draws as offline.
+        if let liveness = RemoteLiveness.cached(in: directory) {
+            store.reapRemote(host: host, alive: liveness.alive, now: liveness.time)
+            if now - liveness.time <= 20 { connections[host] = "connected" }
+        }
     }
     store.applyTitles(CodexTitles.read(), host: Paths.localHostName())
     store.reapLocal(now: now) { pid, started in
@@ -79,9 +90,9 @@ if let index = arguments.firstIndex(of: "--plan-jump") {
     model.update(from: store.visible(now: now), now: now,
                  eventsDirectory: Paths.eventsDirectory,
                  attention: store.attentionCount(now: now),
-                 acknowledged: { _ in false },
+                 acknowledged: { store.isAcknowledged($0) },
                  tabs: Jumper.ghosttyTabs(),
-                 connections: Dictionary(uniqueKeysWithValues: remotes.map { ($0, "offline") }))
+                 connections: connections)
 
     // The panel draws its own material in the window, which does not exist here,
     // so the render gets an opaque background to sit on.

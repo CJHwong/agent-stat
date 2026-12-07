@@ -99,6 +99,7 @@ This fills names for quiet sessions and detects renames without a new hook event
 If profiles contain the same session, the newest valid `updated_at` selects its name.
 Profiles that share an index through a symbolic link read that index once.
 The receiver caches names beside the remote logs in `titles.json`.
+It also keeps the last liveness answer in `alive.json`, so `--render` draws the rows the live panel shows.
 Name updates preserve session status, event timestamps, and attention counts.
 The hook limits indexed names to 200 characters and replaces line breaks with spaces.
 If the index is missing or unreadable, the hook still writes the event without a name.
