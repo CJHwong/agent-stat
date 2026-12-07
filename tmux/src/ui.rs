@@ -901,6 +901,7 @@ fn live_press(
         let entry = view.matches().get(index).copied().cloned();
         if let Some(entry) = entry {
             model::ack(&options.socket, &entry)?;
+            crate::share_acknowledgement(options, &entry);
             if let Some(current) = view
                 .entries
                 .iter_mut()

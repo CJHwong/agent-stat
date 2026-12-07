@@ -173,9 +173,26 @@ fn snapshot_from(
                 entry.state = "idle".into();
             }
             entry.seen = entry.attention.clone();
+            share_acknowledgement(options, entry);
         }
     }
     Ok(entries)
+}
+/// Tell the menu bar panel that this row was seen, so it clears there too.
+fn share_acknowledgement(options: &Options, entry: &model::Entry) {
+    if entry.attention.is_empty() || entry.session.is_empty() {
+        return;
+    }
+    let shared = events::acknowledge(
+        &options.event_root,
+        &options.host,
+        &entry.session,
+        &entry.attention,
+    );
+    // The tmux clear already worked. A failed append costs only the panel sync.
+    if let Err(error) = shared {
+        runtime::log(&format!("Cannot share acknowledgement: {error}"));
+    }
 }
 fn render(options: &Options) -> io::Result<()> {
     let mut reader = events::Reader::new(options.event_root.clone(), options.host.clone());

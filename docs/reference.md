@@ -72,6 +72,16 @@ New processes replace old terminal, pane, and socket metadata.
 The reader skips a record that cannot decode and continues with the file.
 The file name carries the host, because only that machine writes it.
 
+A tmux sidebar clear appends an `Acknowledged` record. A press on the status dot and a selection of the content pane both clear:
+
+```json
+{"ts":1792217790,"event":"Acknowledged","session":"a1b2","file":"devbox-2026-12-07.jsonl","offset":48213}
+```
+
+`file` and `offset` name the end of the last event the sidebar showed.
+The panel clears that row up to that point, so a later ask shows again.
+The record changes no state and no row age.
+
 The optional `source` field distinguishes Claude's `SessionStart` events.
 Ready sessions have solid blue dots and do not count toward the badge.
 A prompt or tool call returns the dot to green.

@@ -6,6 +6,7 @@ func testReviewRegressions() {
     testMultipleTmuxClients()
     testLocalProcessIdentity()
     testPreciseCovers()
+    testSidebarAcknowledgement()
     testPreciseCoverPersistence()
     testReaderPositions()
     testLivenessWithRetainedHistory()
@@ -255,4 +256,27 @@ func testLivenessWindowBoundary() {
     }
     checkEqual(probed.sorted(), [31, 33], "boundary and future timestamps remain eligible")
     checkEqual(store.visible(now: now).map(\.key.id), ["future", "boundary"], "the visibility boundary stays inclusive")
+}
+
+/// A press on the tmux sidebar dot clears the same row in the panel, and only up
+/// to the ask it saw.
+func testSidebarAcknowledgement() {
+    print("a sidebar acknowledgement covers only the ask it saw")
+    let file = "host-2026-10-23.jsonl"
+    let key = SessionKey(host: HOST, id: "pressed")
+    let store = SessionStore(localHost: HOST)
+    store.apply(decode(#"{"ts":100,"event":"Acknowledged","session":"pressed","file":"host-2026-10-23.jsonl","offset":100}"#),
+                host: HOST, position: EventPosition(file: file, offset: 50))
+    checkEqual(store.acknowledged[key] == nil, true, "an acknowledgement opens no row")
+    store.apply(decode(#"{"ts":100,"event":"PermissionRequest","session":"pressed"}"#),
+                host: HOST, position: EventPosition(file: file, offset: 100))
+    checkEqual(store.attentionCount(now: 100), 1, "the ask needs attention")
+    store.apply(decode(#"{"ts":105,"event":"Acknowledged","session":"pressed","file":"host-2026-10-23.jsonl","offset":100}"#),
+                host: HOST, position: EventPosition(file: file, offset: 200))
+    checkEqual(store.attentionCount(now: 105), 0, "the sidebar press clears the panel row")
+    checkEqual(store.sessions[key]?.lastTs ?? 0, 100, "the press does not refresh the row age")
+    checkEqual(store.sessions[key]?.state == .waiting, true, "the press keeps the row state")
+    store.apply(decode(#"{"ts":110,"event":"Stop","session":"pressed"}"#),
+                host: HOST, position: EventPosition(file: file, offset: 300))
+    checkEqual(store.attentionCount(now: 110), 1, "a later ask needs attention again")
 }

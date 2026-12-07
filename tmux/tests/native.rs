@@ -1049,6 +1049,30 @@ fn shared_events_keep_unread_markers_and_unknown_rows_have_no_status() {
     let viewed = dump();
     assert_eq!(viewed[0]["state"], "idle");
     assert_eq!(viewed[0]["unread"], false);
+    let (file, offset) = viewed[0]["attention"]
+        .as_str()
+        .unwrap()
+        .rsplit_once(':')
+        .unwrap();
+    let shared = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flat_map(|entry| {
+            fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|record| record["event"] == "Acknowledged")
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shared.len(),
+        1,
+        "Viewing the pane shares one acknowledgement"
+    );
+    assert_eq!(shared[0]["session"], "first");
+    assert_eq!(shared[0]["file"], file);
+    assert_eq!(shared[0]["offset"].as_u64(), offset.parse().ok());
     sandbox.tmux(&["next-window", "-t", "source"]);
     append_event(
         &path,
@@ -2580,6 +2604,26 @@ fn shared_sidebar_dot_acknowledges_without_switching() {
             "#{@window_sidebar_seen}",
         ]) == attention
     });
+    let (file, offset) = attention.rsplit_once(':').unwrap();
+    client.wait(
+        "dot click shares the acknowledgement with the panel",
+        || {
+            fs::read_dir(sandbox.root.join("events/hosts"))
+                .unwrap()
+                .filter_map(|entry| fs::read_to_string(entry.unwrap().path()).ok())
+                .flat_map(|text| {
+                    text.lines()
+                        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .collect::<Vec<_>>()
+                })
+                .any(|record| {
+                    record["event"] == "Acknowledged"
+                        && record["session"] == "first"
+                        && record["file"] == file
+                        && record["offset"].as_u64() == offset.parse().ok()
+                })
+        },
+    );
     assert_eq!(
         sandbox.tmux(&["display-message", "-p", "-t", "ack:", "#{pane_id}"]),
         second,
