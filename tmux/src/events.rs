@@ -3,10 +3,67 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, BufRead, BufReader, Seek, SeekFrom},
-    os::unix::fs::MetadataExt,
-    path::PathBuf,
+    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
 };
+
+/// The record a sidebar press appends, so the menu bar panel clears the same row.
+pub const ACKNOWLEDGED: &str = "Acknowledged";
+
+/// Append one acknowledgement to this host's history for today.
+///
+/// `attention` is the covered position, `<file name>:<offset>`. The panel compares
+/// it with the position of the last ask, so a later ask still shows as unread.
+pub fn acknowledge(root: &Path, host: &str, session: &str, attention: &str) -> io::Result<()> {
+    let line = acknowledgement(session, attention, epoch_seconds())?;
+    let path = root
+        .join("hosts")
+        .join(format!("{host}-{}.jsonl", local_day()?));
+    // One write call keeps the line whole beside concurrent hook appends.
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(line.as_bytes())
+}
+
+fn acknowledgement(session: &str, attention: &str, now: i64) -> io::Result<String> {
+    let (file, offset) = attention
+        .rsplit_once(':')
+        .and_then(|(file, offset)| Some((file, offset.parse::<u64>().ok()?)))
+        .ok_or_else(|| io::Error::other(format!("Invalid attention position: {attention}")))?;
+    let record = serde_json::json!({
+        "ts": now,
+        "event": ACKNOWLEDGED,
+        "session": session,
+        "file": file,
+        "offset": offset,
+    });
+    Ok(format!("{record}\n"))
+}
+
+fn epoch_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// The local date, the same day the hook gets from `date +%Y-%m-%d`.
+fn local_day() -> io::Result<String> {
+    let now = epoch_seconds() as libc::time_t;
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut parts) }.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!(
+        "{:04}-{:02}-{:02}",
+        parts.tm_year + 1900,
+        parts.tm_mon + 1,
+        parts.tm_mday
+    ))
+}
 
 #[derive(Default, Deserialize)]
 pub struct Record {
@@ -156,6 +213,11 @@ impl Reader {
         let Some(identifier) = record.session else {
             return;
         };
+        // A sidebar press is not agent activity. Folding it in would move the
+        // attention position past the ask it covers and make the row unread again.
+        if record.event == ACKNOWLEDGED {
+            return;
+        }
         self.sequence += 1;
         let session = self.sessions.entry(identifier).or_default();
         session.sequence = self.sequence;
@@ -242,12 +304,13 @@ impl Reader {
         for entry in entries {
             let record = self
                 .sessions
-                .values()
-                .filter(|record| {
+                .iter()
+                .filter(|(_, record)| {
                     record.pane == entry.pane && valid(record, entry.root_pid, processes)
                 })
-                .max_by_key(|record| record.sequence);
-            if let Some(record) = record {
+                .max_by_key(|(_, record)| record.sequence);
+            if let Some((identifier, record)) = record {
+                entry.session = identifier.clone();
                 entry.state = state(record, false).into();
                 entry.completion = record.completion.clone();
                 entry.attention = record.attention.clone();
@@ -323,6 +386,51 @@ mod tests {
         assert!(!reader.sessions.contains_key("s"));
         assert_eq!(reader.sessions["replacement"].state, "idle");
         fs::remove_dir_all(root).expect("test cleanup");
+    }
+
+    #[test]
+    fn a_sidebar_acknowledgement_leaves_the_session_as_it_was() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("agent-stat-ack-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(root.join("hosts")).expect("test directory");
+        let path = root.join(format!(
+            "hosts/test-{}.jsonl",
+            local_day().expect("local day")
+        ));
+        fs::write(
+            &path,
+            b"{\"session\":\"s\",\"event\":\"PermissionRequest\"}\n",
+        )
+        .expect("test history");
+        let mut reader = Reader::new(root.clone(), "test".into());
+        reader.refresh().expect("initial read");
+        let attention = reader.sessions["s"].attention.clone();
+        let sequence = reader.sequence;
+        acknowledge(&root, "test", "s", &attention).expect("acknowledgement");
+        reader.refresh().expect("acknowledged read");
+        assert_eq!(reader.sessions["s"].state, "waiting");
+        assert_eq!(reader.sessions["s"].attention, attention);
+        assert_eq!(reader.sequence, sequence);
+        let written = fs::read_to_string(&path).expect("history");
+        let line = written.lines().last().expect("acknowledgement line");
+        let record: serde_json::Value = serde_json::from_str(line).expect("valid json");
+        let (file, offset) = attention.rsplit_once(':').expect("position");
+        assert_eq!(record["event"], ACKNOWLEDGED);
+        assert_eq!(record["session"], "s");
+        assert_eq!(record["file"], file);
+        assert_eq!(record["offset"], offset.parse::<u64>().expect("offset"));
+        assert!(record["ts"].is_i64());
+        fs::remove_dir_all(root).expect("test cleanup");
+    }
+
+    #[test]
+    fn an_acknowledgement_refuses_a_position_without_an_offset() {
+        assert!(acknowledgement("s", "test-2026-12-07.jsonl", 1).is_err());
+        assert!(acknowledgement("s", "test-2026-12-07.jsonl:x", 1).is_err());
     }
 
     #[test]

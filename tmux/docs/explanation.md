@@ -11,7 +11,8 @@ Without those events, navigation and recovery still work; rows have no status do
 
 The status reader checks the host, process ancestry, and process start time before matching a record to a pane.
 The terminal tracks viewed responses separately from the macOS panel.
-Acknowledging attention in one interface does not acknowledge it in the other.
+A press on a status dot or a selection of the content pane appends an `Acknowledged` record, so the panel clears the same row.
+A click on a panel row clears only the panel.
 
 ## Why windows share a renderer
 

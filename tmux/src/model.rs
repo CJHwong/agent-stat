@@ -23,6 +23,7 @@ pub struct Entry {
     pub state: String,
     pub cwd: String,
     pub seen: String,
+    pub session: String,
     pub completion: String,
     pub attention: String,
     pub unread: bool,

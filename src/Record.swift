@@ -36,10 +36,14 @@ struct Record: Decodable {
     /// teammate. Those records belong to the parent session, not to a session of
     /// their own.
     let agentId: String?
+    /// The covered position of a sidebar `Acknowledged` record: the events file
+    /// name and the byte offset after the line it covers.
+    let file: String?
+    let offset: UInt64?
 
     enum CodingKeys: String, CodingKey {
         case event, source, agent, session, cwd, turn, model, title, tool, message, term, tmux
-        case tty
+        case tty, file, offset
         case tmuxSocket = "tmux_socket"
         case timestamp = "ts"
         case agentPid = "agent_pid"

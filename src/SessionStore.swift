@@ -68,6 +68,10 @@ final class SessionStore {
         let id = record.session ?? ""
         guard !id.isEmpty else { return }
         let key = SessionKey(host: host, id: id)
+        if record.event == "Acknowledged" {
+            applyAcknowledgement(record, key: key)
+            return
+        }
         if let position, let previous = positions[key], position <= previous { return }
         // Subagent and teammate events carry an agent_id. They belong to the
         // parent session's row, not to a session you could go back to, so drop
@@ -104,6 +108,15 @@ final class SessionStore {
         } else {
             openAskTurns[key] = nil
         }
+    }
+
+    /// A clear in the tmux sidebar. It clears the row here too, up to the
+    /// position it names, so a later ask still asks. It is not activity: the row
+    /// keeps its state and its age.
+    private func applyAcknowledgement(_ record: Record, key: SessionKey) {
+        guard sessions[key] != nil, let file = record.file, let offset = record.offset else { return }
+        acknowledge(AttentionReceipt(key: key, timestamp: record.timestamp,
+                                     position: EventPosition(file: file, offset: offset)))
     }
 
     func applyTitles(_ titles: [String: String], host: String) {
