@@ -140,7 +140,7 @@ func testFailureLifecycle() {
 }
 
 func testFinishedRunOutlivesItsProcess() {
-    print("a finished run stays after its process exits")
+    print("a finished run the bridge ended clears like a closed session")
     let host = "Other-Machine"
     let store = SessionStore(localHost: HOST)
     store.apply(decode(#"{"ts":800,"event":"Stop","agent":"codex","session":"done","agent_pid":7}"#), host: host)
@@ -154,8 +154,9 @@ func testFinishedRunOutlivesItsProcess() {
     let later = 801 + SessionStore.crashedGraceSeconds + 1
     let finished = SessionKey(host: host, id: "done")
     check(!store.sessions[finished]!.vanishedWithoutEnd, "a run the bridge ended did not crash")
-    checkEqual(store.visible(now: later).map(\.key.id), ["done"], "only the run the bridge ended stays")
-    checkEqual(store.attentionCount(now: later), 1, "and it needs you")
+    checkEqual(store.sessions[finished]!.state, .ended, "a run the bridge ended after a Stop is closed")
+    checkEqual(store.visible(now: later).count, 0, "and it clears like the others")
+    checkEqual(store.attentionCount(now: later), 0, "and it needs nobody")
 
     var routed = store.sessions[finished]!
     routed.tmuxPane = "%1"
@@ -165,9 +166,6 @@ func testFinishedRunOutlivesItsProcess() {
         return
     }
     check(message.contains("ended"), "and says the run ended")
-
-    store.acknowledge(finished, now: later)
-    check(store.visible(now: later).isEmpty, "a click clears the finished run")
 }
 
 func testRunEnd() {
@@ -185,16 +183,13 @@ func testRunEnd() {
     // The record the bridge writes carries only ts, event and session. Everything
     // else the panel shows comes from that session's own hook records.
     store.apply(decode(#"{"ts":\#(now),"event":"RunEnd","session":"\#(id)"}"#), host: other)
-    checkEqual(store.sessions[key]!.state, .idle, "a finished run keeps its answer")
-    check(store.sessions[key]!.finishedRun, "and the bridge marks the run over")
+    checkEqual(store.sessions[key]!.state, .ended, "a finished run the bridge ended is closed")
     checkEqual(store.sessions[key]!.agent, "codex", "the agent name survives the smaller record")
     checkEqual(store.sessions[key]!.tmuxPane, "%1754", "and so does the terminal to go back to")
-    store.reapRemote(host: other, alive: [id: false], now: now + 1)
-    let later = now + SessionStore.crashedGraceSeconds + 2
-    checkEqual(store.visible(now: later).count, 1, "it stays after its process exits")
-    checkEqual(store.attentionCount(now: later), 1, "and it still needs you")
-    store.acknowledge(key, now: later)
-    checkEqual(store.visible(now: later).count, 0, "a click clears it")
+    checkEqual(store.attentionCount(now: now), 0, "a closed run needs nobody")
+    checkEqual(store.visible(now: now).count, 1, "it shows during the grace period")
+    let later = now + SessionStore.finishedGraceSeconds + 1
+    checkEqual(store.visible(now: later).count, 0, "and clears after it, as a Claude run does")
 
     // An orchestrator resumes one codex session for its next run. That run is live until
     // the bridge ends it too, even after its own Stop.
@@ -205,20 +200,18 @@ func testRunEnd() {
     store.apply(decode(#"{"ts":\#(next + 2),"event":"Stop","session":"\#(id)"}"#), host: other)
     store.reapRemote(host: other, alive: [id: true], now: next + 3)
     let routes = try! Routes.decode(Data(#"{"\#(other)": {"tmux": ["ssh", "peer", "tmux"]}}"#.utf8))
-    check(!store.sessions[key]!.finishedRun, "a resumed run is not the run the bridge ended")
+    checkEqual(store.sessions[key]!.state, .idle, "a resumed run is not the run the bridge ended")
     guard case .route(_, _, let pane, _, _, _) = Jumper.plan(for: store.sessions[key]!, routes: routes) else {
         check(false, "a click on the resumed run goes to its new pane")
         return
     }
     checkEqual(pane ?? "-", "%1760", "the click uses the resumed run's pane")
 
-    // A Claude run the bridge ended stays the same way. Without the bridge record,
-    // a Claude whose process is gone after a Stop is a closed terminal.
+    // A Claude run the bridge ended clears the same way.
     let claude = SessionStore(localHost: HOST)
     claude.apply(decode(#"{"ts":\#(now - 5),"event":"Stop","agent":"claude","session":"c"}"#), host: other)
     claude.apply(decode(#"{"ts":\#(now),"event":"RunEnd","session":"c"}"#), host: other)
-    claude.reapRemote(host: other, alive: ["c": false], now: now + 1)
-    checkEqual(claude.visible(now: later).count, 1, "a finished Claude run stays too")
+    checkEqual(claude.visible(now: later).count, 0, "a finished Claude run clears too")
 
     // A run that ends before its turn finished is not an answer.
     let cut = SessionStore(localHost: HOST)

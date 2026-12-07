@@ -78,10 +78,6 @@ struct Session {
     /// Whether the session reported anything before an end record. A bare SessionEnd
     /// from a Codex app-server session is not a failed turn; it is not a row at all.
     var sawActivity = false
-    /// An orchestrator said the run is over. Set only after a finished turn, which
-    /// left an answer for you, so the row stays until you click it.
-    var runEnded = false
-    var finishedRun: Bool { runEnded && state == .idle }
 
     init(key: SessionKey) {
         self.key = key
@@ -148,13 +144,10 @@ struct Session {
             // process, taken in copy().
             state = .starting
             startSource = record.source
-            // An orchestrator can resume one session id for its next run. That run is not over.
-            runEnded = false
             tool = nil
             toolStartedAt = nil
         case "UserPromptSubmit":
             state = .running
-            runEnded = false
             tool = nil
             toolStartedAt = nil
         case "PreToolUse":
@@ -195,12 +188,8 @@ struct Session {
             // Deliberately not SessionEnd: codex never sent one, and a record
             // that borrowed that name would read as codex's own report. A run that
             // ends before Codex sent Stop did not finish, so it fails like one.
-            guard state == .idle else {
-                end(record, inferFailure: true)
-                return
-            }
-            // A finished turn keeps its answer. Nothing runs on after the run.
-            runEnded = true
+            // A run that finished ends like a Claude run that sent SessionEnd.
+            end(record, inferFailure: true)
             liveSubagents.removeAll()
         default:
             // SubagentStart, SubagentStop, and anything a newer writer adds.
@@ -286,12 +275,10 @@ struct Session {
     /// local session whose pid is gone has nothing left to do. The panel says so
     /// in the row text, leaves it out of the attention count, and must not paint
     /// it as a row that needs you.
-    ///
-    /// A run the end bridge closed after its turn is the exception: it left an answer
-    /// for you. Without that record a finished turn whose process is gone is a closed
-    /// terminal, for Codex too, which sends no end record when its tab closes.
+    /// A finished turn whose process is gone is a closed terminal, for Codex too,
+    /// which sends no end record when its tab closes.
     var vanishedWithoutEnd: Bool {
-        alive == false && !terminalStates.contains(state) && !finishedRun
+        alive == false && !terminalStates.contains(state)
     }
 
     func age(now: Int) -> Int {
