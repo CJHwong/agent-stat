@@ -258,11 +258,34 @@ struct SessionRowView: View {
 struct SessionDot: View {
     let accent: Color
     let pulsing: Bool
+    @Environment(\.offscreenRender) private var offscreen
 
     var body: some View {
-        DotView(accent: accent, pulsing: pulsing)
+        dot
             .frame(width: 6, height: 6)
             .offset(y: -3)
+    }
+
+    /// ImageRenderer draws no AppKit view, only a placeholder, so a render
+    /// gets a still SwiftUI dot instead of the layer.
+    @ViewBuilder private var dot: some View {
+        if offscreen {
+            Circle().fill(accent)
+        } else {
+            DotView(accent: accent, pulsing: pulsing)
+        }
+    }
+}
+
+private struct OffscreenRenderKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// True while `--render` draws the panel to an image.
+    var offscreenRender: Bool {
+        get { self[OffscreenRenderKey.self] }
+        set { self[OffscreenRenderKey.self] = newValue }
     }
 }
 
