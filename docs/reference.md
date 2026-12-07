@@ -25,10 +25,10 @@ The row still says the turn failed. Work in flight counts whoever is doing it: a
 turn that finished while its subagents run on stays green, keeps pulsing, and stays out
 of the badge until its last subagent stops. A session that vanished without an end record
 is waiting on nobody, so it takes the same grey as a clean end and stays out of the count.
-A run the end bridge closed after a Stop is the exception: it left an answer, so it stays
-red until you click it, or for 24 hours. A run the bridge closed before its turn finished
-ends like any other. A Codex you close with its tab sends no end record, so it clears as a
-vanished process.
+A run the end bridge closed after a Stop ends like a Claude run that sent its own end: it
+turns grey and clears after the grace period. A Codex run the bridge closed before its turn
+finished counts as a failure. A Codex you close with its tab sends no end record, so it
+clears as a vanished process.
 A click on a session whose process ended moves nothing, because its old pane can belong to
 something else now. For the same reason, a click on a row from another machine moves
 nothing while the stream from that machine is not connected. The row keeps the last
