@@ -3101,6 +3101,35 @@ fn wait_for_shared_services(sandbox: &Sandbox, count: usize) -> Vec<u32> {
     }
 }
 
+fn open_files(pid: u32) -> Vec<String> {
+    let listing = Command::new("lsof")
+        .args(["-p", &pid.to_string(), "-Fn"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The service shows in ps before it records its pid and binds its socket. A test
+/// that acts earlier sees no socket, and a second service sees no live owner.
+fn wait_for_bound_service(sandbox: &Sandbox) -> (u32, Vec<String>) {
+    let service = wait_for_shared_services(sandbox, 1)[0];
+    let deadline = SystemTime::now() + SETTLE;
+    loop {
+        let files = open_files(service);
+        if files.iter().any(|path| path.ends_with(".sock")) {
+            return (service, files);
+        }
+        if SystemTime::now() >= deadline {
+            panic!("service {service} bound no socket: {files:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The system deletes old regular files in /tmp at midnight. The service lock
 /// used to live there, and flock on a replaced inode let a second renderer run.
 #[test]
@@ -3128,16 +3157,10 @@ fn a_deleted_service_lock_does_not_start_a_second_renderer() {
             .unwrap(),
     ]);
     success(sandbox.command("lock", "enable").output().unwrap());
-    let service = wait_for_shared_services(&sandbox, 1)[0];
-    let listing = Command::new("lsof")
-        .args(["-p", &service.to_string(), "-Fn"])
-        .output()
-        .unwrap();
-    let locks = String::from_utf8_lossy(&listing.stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix('n'))
+    let (service, files) = wait_for_bound_service(&sandbox);
+    let locks = files
+        .into_iter()
         .filter(|path| path.ends_with(".lock"))
-        .map(str::to_owned)
         .collect::<Vec<_>>();
     assert!(!locks.is_empty(), "no service lock listed for {service}");
     for lock in &locks {
@@ -3203,17 +3226,11 @@ fn a_removed_service_socket_is_bound_again() {
             .unwrap(),
     ]);
     success(sandbox.command("socket", "enable").output().unwrap());
-    let service = wait_for_shared_services(&sandbox, 1)[0];
-    let listing = Command::new("lsof")
-        .args(["-p", &service.to_string(), "-Fn"])
-        .output()
-        .unwrap();
-    let socket = String::from_utf8_lossy(&listing.stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix('n'))
+    let (_, files) = wait_for_bound_service(&sandbox);
+    let socket = files
+        .into_iter()
         .find(|path| path.ends_with(".sock"))
-        .expect("service socket")
-        .to_owned();
+        .expect("service socket");
     fs::remove_file(&socket).unwrap();
     let deadline = SystemTime::now() + SETTLE;
     while SystemTime::now() < deadline && !Path::new(&socket).exists() {
