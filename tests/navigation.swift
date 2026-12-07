@@ -221,14 +221,16 @@ func testNavigationShellQuoting() {
 
 func testNavigationSharedDeadline() {
     print("navigation: several commands share one operation deadline")
+    // The first command leaves a full second for a slow process start. A restarted
+    // deadline takes at least 3 seconds in total, and a shared one about 2.
     let started = ProcessInfo.processInfo.systemUptime
-    CommandRunner.withDeadline(timeout: 0.2) {
-        let first = CommandRunner.run("/bin/sh", ["-c", "sleep 0.1"])
+    CommandRunner.withDeadline(timeout: 2) {
+        let first = CommandRunner.run("/bin/sh", ["-c", "sleep 1"])
         checkEqual(first.status, 0, "the first command completes inside the deadline")
         let second = CommandRunner.run("/bin/sh", ["-c", "sleep 30"])
         check(second.timedOut, "the second command uses only the remaining time")
     }
-    check(ProcessInfo.processInfo.systemUptime - started < 1, "several commands cannot restart the deadline")
+    check(ProcessInfo.processInfo.systemUptime - started < 2.8, "several commands cannot restart the deadline")
 }
 
 /// A route tab name can also appear in an unrelated tab title. The tab that runs
