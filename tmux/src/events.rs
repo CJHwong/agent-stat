@@ -1,7 +1,7 @@
 use crate::model::{Entry, Process, belongs};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -82,6 +82,14 @@ pub struct Record {
     pub position: String,
 }
 
+/// Seconds a subagent start counts with no stop, on the parent clock.
+///
+/// A subagent sends nothing between its start and its stop, and a cancelled one
+/// sends no stop at all. Without a limit, one lost stop keeps the row working for
+/// the life of the session. A teammate starts again on every message, so each
+/// start renews it. The menu bar panel uses the same limit.
+const CHILD_LIMIT: f64 = 2.0 * 60.0 * 60.0;
+
 #[derive(Default)]
 struct Session {
     pane: String,
@@ -89,7 +97,8 @@ struct Session {
     pid: u32,
     started: String,
     state: String,
-    children: HashSet<String>,
+    /// Running subagents by id, with the time of the latest start.
+    children: HashMap<String, f64>,
     sequence: u64,
     cwd: String,
     updated: f64,
@@ -98,9 +107,9 @@ struct Session {
 }
 
 impl Session {
-    fn child(&mut self, event: &str, child: String, completion: &str) {
+    fn child(&mut self, event: &str, child: String, ts: f64, completion: &str) {
         if event == "SubagentStart" {
-            self.children.insert(child);
+            self.children.insert(child, ts);
             return;
         }
         if event != "SubagentStop" {
@@ -111,6 +120,14 @@ impl Session {
             self.completion = completion.into();
             self.attention = completion.into();
         }
+    }
+
+    /// Forget every start older than the limit, measured from the newest parent
+    /// event. The completion stays at the last Stop: no later moment finished it.
+    fn forget_stale_children(&mut self) {
+        let updated = self.updated;
+        self.children
+            .retain(|_, started| updated - *started < CHILD_LIMIT);
     }
 }
 
@@ -222,11 +239,12 @@ impl Reader {
         let session = self.sessions.entry(identifier).or_default();
         session.sequence = self.sequence;
         if let Some(child) = record.agent_id {
-            session.child(&record.event, child, &record.position);
+            session.child(&record.event, child, record.ts, &record.position);
             return;
         }
         session.attention = record.position.clone();
         session.updated = session.updated.max(record.ts);
+        session.forget_stale_children();
         if let Some(cwd) = record.cwd {
             session.cwd = cwd;
         }
@@ -240,6 +258,11 @@ impl Reader {
             session.pane = pane;
         }
         if let Some(pid) = record.agent_pid {
+            // A subagent runs inside its parent process, so it ends with it. A
+            // cancelled or crashed one never sends a stop.
+            if pid != 0 && session.pid != pid {
+                session.children.clear();
+            }
             session.pid = pid;
         }
         if let Some(started) = record.agent_start {
@@ -481,5 +504,52 @@ mod tests {
         });
         assert_eq!(state(&reader.sessions["parent"], false), "done");
         assert_eq!(state(&reader.sessions["parent"], true), "idle");
+    }
+
+    fn event(kind: &str, ts: f64, pid: Option<u32>, child: Option<&str>) -> Record {
+        Record {
+            event: kind.into(),
+            session: Some("parent".into()),
+            agent_id: child.map(Into::into),
+            agent_pid: pid,
+            ts,
+            ..Record::default()
+        }
+    }
+
+    #[test]
+    fn a_new_process_forgets_children_that_never_stopped() {
+        let mut reader = Reader::new(PathBuf::new(), "test".into());
+        reader.apply(event("UserPromptSubmit", 100.0, Some(7), None));
+        reader.apply(event("SubagentStart", 101.0, Some(7), Some("lost")));
+        reader.apply(event("StopFailure", 102.0, Some(7), None));
+        reader.apply(event("UserPromptSubmit", 900.0, Some(8), None));
+        reader.apply(event("Stop", 910.0, Some(8), None));
+        assert!(reader.sessions["parent"].children.is_empty());
+        assert_eq!(state(&reader.sessions["parent"], false), "done");
+    }
+
+    #[test]
+    fn a_start_two_hours_older_than_the_parent_work_stops_counting() {
+        let mut reader = Reader::new(PathBuf::new(), "test".into());
+        reader.apply(event("UserPromptSubmit", 1000.0, Some(7), None));
+        reader.apply(event("SubagentStart", 1001.0, Some(7), Some("gone")));
+        reader.apply(event("Stop", 1010.0, Some(7), None));
+        assert_eq!(state(&reader.sessions["parent"], false), "working");
+        reader.apply(event("UserPromptSubmit", 9000.0, Some(7), None));
+        reader.apply(event("Stop", 9010.0, Some(7), None));
+        assert_eq!(state(&reader.sessions["parent"], false), "done");
+    }
+
+    #[test]
+    fn a_renewed_teammate_survives_compaction_and_still_counts() {
+        let mut reader = Reader::new(PathBuf::new(), "test".into());
+        reader.apply(event("UserPromptSubmit", 1000.0, Some(7), None));
+        reader.apply(event("SubagentStart", 1001.0, Some(7), Some("mate")));
+        reader.apply(event("SubagentStop", 7000.0, Some(7), Some("mate")));
+        reader.apply(event("SubagentStart", 7000.0, Some(7), Some("mate")));
+        reader.apply(event("SessionStart", 7100.0, Some(7), None));
+        reader.apply(event("Stop", 9000.0, Some(7), None));
+        assert_eq!(state(&reader.sessions["parent"], false), "working");
     }
 }
