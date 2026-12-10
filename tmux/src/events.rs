@@ -293,6 +293,7 @@ impl Reader {
         entries: &[Entry],
         processes: &HashMap<u32, Process>,
     ) -> HashMap<String, Agent> {
+        let now = epoch_seconds() as f64;
         let mut agents = HashMap::new();
         for entry in entries {
             let record = self
@@ -310,7 +311,7 @@ impl Reader {
                         session_id: identifier.clone(),
                         pid: record.pid,
                         start: record.started.clone(),
-                        state: state(record, false).into(),
+                        state: state(record, false, now).into(),
                         updated: record.updated,
                         cwd: record.cwd.clone(),
                         profile: String::new(),
@@ -324,6 +325,7 @@ impl Reader {
     }
 
     pub fn decorate(&self, entries: &mut [Entry], processes: &HashMap<u32, Process>) {
+        let now = epoch_seconds() as f64;
         for entry in entries {
             let record = self
                 .sessions
@@ -334,7 +336,7 @@ impl Reader {
                 .max_by_key(|(_, record)| record.sequence);
             if let Some((identifier, record)) = record {
                 entry.session = identifier.clone();
-                entry.state = state(record, false).into();
+                entry.state = state(record, false, now).into();
                 entry.completion = record.completion.clone();
                 entry.attention = record.attention.clone();
                 entry.unread = matches!(entry.state.as_str(), "done" | "waiting")
@@ -356,9 +358,12 @@ fn valid(record: &Session, root: u32, processes: &HashMap<u32, Process>) -> bool
         && belongs(record.pid, root, processes)
 }
 
-fn state(record: &Session, active: bool) -> &str {
+/// `now` is the wall clock. A cancelled subagent under a parent that went quiet
+/// sends no record that could expire its start, so only the clock can.
+fn state(record: &Session, active: bool, now: f64) -> &str {
+    let running = |started: &f64| now - started < CHILD_LIMIT;
     match record.state.as_str() {
-        "done" if !record.children.is_empty() => "working",
+        "done" if record.children.values().any(running) => "working",
         "done" if active => "idle",
         other => other,
     }
@@ -495,15 +500,15 @@ mod tests {
             };
             reader.apply(record);
         }
-        assert_eq!(state(&reader.sessions["parent"], false), "working");
+        assert_eq!(state(&reader.sessions["parent"], false, 0.0), "working");
         reader.apply(Record {
             event: "SubagentStop".into(),
             session: Some("parent".into()),
             agent_id: Some("child".into()),
             ..Record::default()
         });
-        assert_eq!(state(&reader.sessions["parent"], false), "done");
-        assert_eq!(state(&reader.sessions["parent"], true), "idle");
+        assert_eq!(state(&reader.sessions["parent"], false, 0.0), "done");
+        assert_eq!(state(&reader.sessions["parent"], true, 0.0), "idle");
     }
 
     fn event(kind: &str, ts: f64, pid: Option<u32>, child: Option<&str>) -> Record {
@@ -526,7 +531,7 @@ mod tests {
         reader.apply(event("UserPromptSubmit", 900.0, Some(8), None));
         reader.apply(event("Stop", 910.0, Some(8), None));
         assert!(reader.sessions["parent"].children.is_empty());
-        assert_eq!(state(&reader.sessions["parent"], false), "done");
+        assert_eq!(state(&reader.sessions["parent"], false, 910.0), "done");
     }
 
     #[test]
@@ -535,10 +540,10 @@ mod tests {
         reader.apply(event("UserPromptSubmit", 1000.0, Some(7), None));
         reader.apply(event("SubagentStart", 1001.0, Some(7), Some("gone")));
         reader.apply(event("Stop", 1010.0, Some(7), None));
-        assert_eq!(state(&reader.sessions["parent"], false), "working");
+        assert_eq!(state(&reader.sessions["parent"], false, 1010.0), "working");
         reader.apply(event("UserPromptSubmit", 9000.0, Some(7), None));
         reader.apply(event("Stop", 9010.0, Some(7), None));
-        assert_eq!(state(&reader.sessions["parent"], false), "done");
+        assert_eq!(state(&reader.sessions["parent"], false, 9010.0), "done");
     }
 
     #[test]
@@ -550,6 +555,18 @@ mod tests {
         reader.apply(event("SubagentStart", 7000.0, Some(7), Some("mate")));
         reader.apply(event("SessionStart", 7100.0, Some(7), None));
         reader.apply(event("Stop", 9000.0, Some(7), None));
-        assert_eq!(state(&reader.sessions["parent"], false), "working");
+        assert_eq!(state(&reader.sessions["parent"], false, 9000.0), "working");
+    }
+
+    #[test]
+    fn a_lost_start_under_a_quiet_parent_stops_counting_on_the_clock() {
+        let mut reader = Reader::new(PathBuf::new(), "test".into());
+        reader.apply(event("UserPromptSubmit", 1000.0, Some(7), None));
+        reader.apply(event("SubagentStart", 1001.0, Some(7), Some("cancelled")));
+        reader.apply(event("Stop", 1038.0, Some(7), None));
+        let parent = &reader.sessions["parent"];
+        assert_eq!(state(parent, false, 1001.0 + CHILD_LIMIT - 1.0), "working");
+        assert_eq!(state(parent, false, 1001.0 + CHILD_LIMIT), "done");
+        assert_eq!(state(parent, true, 1001.0 + CHILD_LIMIT), "idle");
     }
 }
