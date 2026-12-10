@@ -71,22 +71,44 @@ grep -q '"tty":null' "$PROBE"/hosts/*.jsonl 2>/dev/null || {
     rm -r "$PROBE"
     exit 1
 }
-# A machine with no terminal open cannot exercise the other half, so skip it there
-# rather than failing a test the environment cannot answer.
-WITH_TTY=$(ps -Ao pid=,tty= | awk '$2 != "??" && $2 != "" { print $1; exit }')
-if [ -n "$WITH_TTY" ]; then
-    printf '%s' '{"hook_event_name":"SessionStart","session_id":"t2","cwd":"/w"}' \
-        | AGENT_STAT_DIR="$PROBE" AGENT_HOOK_AGENT_PID="$WITH_TTY" "$HOOK" claude
-    grep -q '"tty":"/dev/ttys' "$PROBE"/hosts/*.jsonl 2>/dev/null || {
-        echo "  FAIL: a process with a terminal recorded no tty"
-        cat "$PROBE"/hosts/*.jsonl
+# The other half needs a process with a terminal, so the test starts its own on a
+# new pseudo terminal. Borrowing the first process with a tty raced: a short-lived
+# one, such as a polling ssh, could exit between the ps that chose it and the ps
+# in the hook, and the hook then rightly recorded no tty. Measured at 24 of 150.
+# Owning the process also runs this half where no terminal is open.
+TTY_PIDFILE="$PROBE/tty-holder.pid"
+# shellcheck disable=SC2016 # $$ must expand in the child shell, not here.
+script -q /dev/null /bin/sh -c 'echo $$ > "$0"; exec sleep 30' "$TTY_PIDFILE" \
+    </dev/null >/dev/null 2>&1 &
+TTY_SCRIPT=$!
+for _ in $(seq 100); do
+    [ -s "$TTY_PIDFILE" ] && break
+    sleep 0.05
+done
+WITH_TTY=$(cat "$TTY_PIDFILE" 2>/dev/null || true)
+EXPECTED_TTY=$(ps -o tty= -p "${WITH_TTY:-0}" 2>/dev/null | tr -d ' ' || true)
+stop_tty_holder() {
+    kill "$TTY_SCRIPT" ${WITH_TTY:+"$WITH_TTY"} 2>/dev/null || true
+    wait "$TTY_SCRIPT" 2>/dev/null || true
+}
+case "$EXPECTED_TTY" in
+    ''|'??')
+        echo "  FAIL: could not start a process on its own pseudo terminal"
+        stop_tty_holder
         rm -r "$PROBE"
         exit 1
-    }
-    echo "  hook: records the tty of a session that has one, and none when it does not"
-else
-    echo "  hook: no terminal on this machine, checked the no-tty half only"
-fi
+        ;;
+esac
+printf '%s' '{"hook_event_name":"SessionStart","session_id":"t2","cwd":"/w"}' \
+    | AGENT_STAT_DIR="$PROBE" AGENT_HOOK_AGENT_PID="$WITH_TTY" "$HOOK" claude
+stop_tty_holder
+grep -q "\"tty\":\"/dev/$EXPECTED_TTY\"" "$PROBE"/hosts/*.jsonl 2>/dev/null || {
+    echo "  FAIL: a process on /dev/$EXPECTED_TTY did not record that tty"
+    cat "$PROBE"/hosts/*.jsonl
+    rm -r "$PROBE"
+    exit 1
+}
+echo "  hook: records the tty of a session that has one, and none when it does not"
 rm -r "$PROBE"
 echo
 
