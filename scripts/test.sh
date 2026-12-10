@@ -97,6 +97,7 @@ swiftc -o "$BIN" \
     "$HERE/tests/navigation.swift" \
     "$HERE/tests/icon.swift" \
     "$HERE/tests/failure.swift" \
+    "$HERE/tests/subagents.swift" \
     "$HERE/tests/transport.swift" \
     "$HERE/tests/titles.swift" \
     "$HERE/tests/review-regressions.swift" \

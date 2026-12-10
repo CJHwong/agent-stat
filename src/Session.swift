@@ -95,6 +95,7 @@ struct Session {
     mutating func apply(_ record: Record) {
         copy(record)
         fold(record)
+        dropStaleSubagents()
         if record.event != "SessionEnd", record.event != "RunEnd" { sawActivity = true }
     }
 
@@ -113,6 +114,9 @@ struct Session {
                 tmuxPane = nil
                 tmuxSocket = nil
                 term = nil
+                // A subagent runs inside its parent process, so it ends with it.
+                // A cancelled or crashed one never sends a stop.
+                liveSubagents.removeAll()
             }
             agentPid = pid
         }
@@ -236,27 +240,43 @@ struct Session {
     }
 
     /// The subagents currently running inside this session, by the id the agent
-    /// gave each one.
+    /// gave each one, with the time of the latest start.
     ///
     /// A subagent is not a session you can go back to, so it never gets a row. It
     /// does mean the parent is still working, which is the one thing a row needs
     /// to say while the parent itself is quiet.
-    var liveSubagents: Set<String> = []
+    var liveSubagents: [String: Int] = [:]
+
+    /// How long a start counts with no stop, measured on the parent's own clock.
+    ///
+    /// A subagent sends nothing between its start and its stop, and a cancelled
+    /// one sends no stop at all. Without a limit, one lost stop keeps the row
+    /// working for the life of the session. A teammate starts again on every
+    /// message, so each start renews it.
+    static let subagentLimit = 2 * 60 * 60
 
     /// Fold a subagent event into the parent session.
     ///
     /// The state is the parent's to report, so this moves only the clock and the
     /// count, and only for the two events that carry information a row can use. A
     /// subagent tool call is dropped, the way it always was. A subagent that never
-    /// reports its stop leaves the count standing, which is what the records that
-    /// arrived say.
+    /// reports its stop counts until its process changes or the limit passes.
     mutating func applySubagent(_ record: Record, agentId: String) {
         switch record.event {
-        case "SubagentStart": liveSubagents.insert(agentId)
-        case "SubagentStop": liveSubagents.remove(agentId)
+        case "SubagentStart": liveSubagents[agentId] = record.timestamp
+        case "SubagentStop": liveSubagents[agentId] = nil
         default: return
         }
         if record.timestamp > lastTs { lastTs = record.timestamp }
+        dropStaleSubagents()
+    }
+
+    /// Forget every start older than the limit, measured from the newest record.
+    ///
+    /// The fold stays deterministic: the result depends only on the records, never
+    /// on the wall clock.
+    private mutating func dropStaleSubagents() {
+        liveSubagents = liveSubagents.filter { lastTs - $0.value < Session.subagentLimit }
     }
 
     /// Is work in flight, whoever is doing it?
