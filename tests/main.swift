@@ -823,6 +823,7 @@ func testGroupingByMachine() {
 
 testSubagentsIgnored()
 testLostSubagentStops()
+MainActor.assumeIsolated { testQuietParentSubagentsExpire() }
 testMachineGating()
 testPlacement()
 testAcknowledge()

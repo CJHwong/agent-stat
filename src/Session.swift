@@ -95,7 +95,7 @@ struct Session {
     mutating func apply(_ record: Record) {
         copy(record)
         fold(record)
-        dropStaleSubagents()
+        forgetSubagents(at: lastTs)
         if record.event != "SessionEnd", record.event != "RunEnd" { sawActivity = true }
     }
 
@@ -268,15 +268,16 @@ struct Session {
         default: return
         }
         if record.timestamp > lastTs { lastTs = record.timestamp }
-        dropStaleSubagents()
+        forgetSubagents(at: lastTs)
     }
 
-    /// Forget every start older than the limit, measured from the newest record.
+    /// Forget every start older than the limit at `clock`.
     ///
-    /// The fold stays deterministic: the result depends only on the records, never
-    /// on the wall clock.
-    private mutating func dropStaleSubagents() {
-        liveSubagents = liveSubagents.filter { lastTs - $0.value < Session.subagentLimit }
+    /// The fold passes the newest record, so it stays deterministic. The store
+    /// passes the wall clock, because a parent that went quiet sends no record
+    /// that could expire a lost start.
+    mutating func forgetSubagents(at clock: Int) {
+        liveSubagents = liveSubagents.filter { clock - $0.value < Session.subagentLimit }
     }
 
     /// Is work in flight, whoever is doing it?

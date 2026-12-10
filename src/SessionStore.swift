@@ -282,11 +282,23 @@ final class SessionStore {
     /// takes once its last event leaves the visible window: nothing can probe
     /// its pid, and it never sent an end record.
     func attentionCount(now: Int) -> Int {
-        sessions.values.filter { shouldShow($0, now: now) && needsAttention($0) }.count
+        expireSubagents(now: now)
+        return sessions.values.filter { shouldShow($0, now: now) && needsAttention($0) }.count
     }
 
     /// A cover older than the visible window can hide no row that is still shown, so
     /// it is dropped. Without this the file gains a key for every click, forever.
+    /// A cancelled subagent sends no stop, and a parent that went quiet sends no
+    /// record to expire it, so only the clock can. Both readers call this first,
+    /// so the row, its dot and the badge agree whichever runs first.
+    private func expireSubagents(now: Int) {
+        for (key, session) in sessions where !session.liveSubagents.isEmpty {
+            var updated = session
+            updated.forgetSubagents(at: now)
+            if updated.liveSubagents.count != session.liveSubagents.count { sessions[key] = updated }
+        }
+    }
+
     private func pruneAcknowledgements(now: Int) {
         let oldest = now - Self.visibleWindowSeconds
         for (key, cover) in acknowledged
@@ -308,6 +320,7 @@ final class SessionStore {
     /// Rows for the panel: what needs you first, then what is working, then the
     /// rest. Within a rank, most recent first.
     func visible(now: Int) -> [Session] {
+        expireSubagents(now: now)
         pruneAcknowledgements(now: now)
         pruneDismissals(now: now)
         return sessions.values

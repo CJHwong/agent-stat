@@ -42,3 +42,39 @@ func testLostSubagentStops() {
     checkEqual(team.sessions[SessionKey(host: HOST, id: "t")]!.isBusy, true,
                "a renewed teammate survives compaction and still counts")
 }
+
+/// A cancelled subagent under a parent that goes quiet sends nothing more, so
+/// no record can expire it. The clock has to.
+@MainActor
+func testQuietParentSubagentsExpire() {
+    print("quiet parent subagents expire")
+    let store = SessionStore(localHost: HOST)
+    let key = SessionKey(host: HOST, id: "q")
+    store.apply(decode(#"{"ts":1000,"event":"UserPromptSubmit","session":"q","agent_pid":7}"#), host: HOST)
+    store.apply(decode(#"{"ts":1001,"event":"SubagentStart","session":"q","agent_id":"cancelled"}"#), host: HOST)
+    store.apply(decode(#"{"ts":1038,"event":"Stop","session":"q","agent_pid":7,"message":"m"}"#), host: HOST)
+    store.reapLocal(now: 1040) { _, _ in true }
+
+    let early = 1001 + Session.subagentLimit - 1
+    checkEqual(store.attentionCount(now: early), 0, "a start under the limit still keeps the row working")
+    checkEqual(store.visible(now: early).first?.isBusy, true, "and the row reads as busy")
+
+    let late = 1001 + Session.subagentLimit
+    let model = PanelModel()
+    model.update(from: store.visible(now: early), now: early, eventsDirectory: URL(fileURLWithPath: "/unused"),
+                 attention: store.attentionCount(now: early), acknowledged: { _ in false })
+    checkEqual(model.groups[0].rows[0].accent, .green, "the panel draws it green before the limit")
+    let result = model.update(from: store.visible(now: late), now: late,
+                              eventsDirectory: URL(fileURLWithPath: "/unused"),
+                              attention: store.attentionCount(now: late), acknowledged: { _ in false })
+    let row = model.groups[0].rows[0]
+    checkEqual(result.content, true, "the limit passing alone redraws the panel")
+    checkEqual(row.accent, .red, "with no new record, the finished turn waits on you")
+    check(!row.detail.contains("subagent"), "and the row no longer counts the subagent")
+    checkEqual(store.attentionCount(now: late), 1, "so the badge counts it")
+    checkEqual(store.sessions[key]!.liveSubagents.count, 0, "the start is forgotten")
+
+    // A stop that arrives after the start was forgotten changes nothing.
+    store.apply(decode(#"{"ts":9000,"event":"SubagentStop","session":"q","agent_id":"cancelled"}"#), host: HOST)
+    checkEqual(store.sessions[key]!.isBusy, false, "a late stop leaves the row as it was")
+}
