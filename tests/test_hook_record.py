@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Check the bytes the hook appends: the record shape, the day file, and the ps fields."""
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+from zoneinfo import ZoneInfo
+
+HOOK = Path(__file__).resolve().parents[1] / "hooks/agent-stat-hook.sh"
+KEYS = [
+    "v",
+    "ts",
+    "agent",
+    "agent_pid",
+    "agent_start",
+    "term",
+    "tmux",
+    "tmux_socket",
+    "tty",
+    "event",
+    "source",
+    "agent_id",
+    "session",
+    "cwd",
+    "turn",
+    "model",
+    "title",
+    "tool",
+    "dur_ms",
+    "message",
+]
+
+
+class HookRecordTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="agent-stat-hook-record-")
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.events = self.directory / "events"
+        self.environment = os.environ.copy()
+        self.environment.update(
+            HOME=str(self.directory),
+            CODEX_HOME=str(self.directory / "codex"),
+            AGENT_STAT_DIR=str(self.events),
+            AGENT_HOOK_AGENT_PID=str(os.getpid()),
+        )
+
+    def hook(self, raw, agent="claude"):
+        result = subprocess.run(
+            [str(HOOK), agent],
+            input=raw,
+            capture_output=True,
+            env=self.environment,
+            timeout=3,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"{}\n")
+
+    def event(self, kind="PreToolUse", agent="claude", **fields):
+        payload = {"hook_event_name": kind, "session_id": "s1", "cwd": "/probe"}
+        payload.update(fields)
+        self.hook(json.dumps(payload, ensure_ascii=False).encode(), agent)
+
+    def files(self):
+        return sorted((self.events / "hosts").glob("*.jsonl"))
+
+    def lines(self):
+        return [
+            line for path in self.files() for line in path.read_bytes().splitlines()
+        ]
+
+    def records(self):
+        return [json.loads(line) for line in self.lines()]
+
+    def test_record_keeps_its_keys_in_order(self):
+        before = int(time.time())
+        self.event(tool_name="Bash", prompt_id="t1")
+        after = int(time.time())
+        [record] = self.records()
+        self.assertEqual(list(record), KEYS)
+        self.assertIsInstance(record["ts"], int)
+        self.assertTrue(before <= record["ts"] <= after)
+        self.assertEqual(record["event"], "PreToolUse")
+        self.assertEqual(record["turn"], "t1")
+        self.assertEqual(record["tool"], "Bash")
+
+    def test_day_file_follows_the_local_time_zone(self):
+        days = []
+        for zone in ["Pacific/Kiritimati", "Etc/GMT+12"]:
+            with self.subTest(zone=zone):
+                self.environment["TZ"] = zone
+                self.event(kind="Stop", session_id=zone)
+                record = self.records()[-1]
+                expected = datetime.fromtimestamp(record["ts"], ZoneInfo(zone))
+                day = expected.strftime("%Y-%m-%d")
+                host = os.uname().nodename.removesuffix(".local")
+                self.assertIn(
+                    self.events / "hosts" / f"{host}-{day}.jsonl", self.files()
+                )
+                days.append(day)
+        self.assertNotEqual(days[0], days[1], "26 hours apart is always two days")
+
+    def test_session_start_records_the_process_start_and_tty(self):
+        self.event(kind="SessionStart", source="startup")
+        [record] = self.records()
+        line = subprocess.run(
+            ["ps", "-o", "lstart=,tty=", "-p", str(os.getpid())],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        self.assertEqual(record["agent_start"], " ".join(line[:-1]))
+        tty = None if line[-1] in ("??", "?") else "/dev/" + line[-1]
+        self.assertEqual(record["tty"], tty)
+        self.assertEqual(record["source"], "startup")
+        self.assertEqual(list(record), KEYS)
+
+    def test_tool_input_that_mentions_session_start_skips_ps(self):
+        self.event(tool_name="Grep", tool_input={"pattern": "SessionStart"})
+        [record] = self.records()
+        self.assertIsNone(record["agent_start"])
+        self.assertIsNone(record["tty"])
+
+    def test_large_tool_output_still_lands_without_the_output(self):
+        self.event(
+            kind="PostToolUse",
+            tool_name="Read",
+            tool_response={"text": "x" * 1_000_000},
+        )
+        [line] = self.lines()
+        self.assertLess(len(line), 4096)
+        self.assertEqual(json.loads(line)["event"], "PostToolUse")
+
+    def test_unicode_stays_raw_utf8(self):
+        self.event(kind="Stop", last_assistant_message="naïve 🙂\nnext")
+        [line] = self.lines()
+        self.assertIn("naïve 🙂 next".encode(), line)
+
+    def test_empty_and_malformed_payloads_write_nothing(self):
+        for raw in [b"", b"not json", b'{"hook_event_name":']:
+            with self.subTest(raw=raw):
+                self.hook(raw)
+        self.assertEqual(self.lines(), [])
+
+    def test_codex_without_an_index_still_lands(self):
+        self.event(kind="Stop", agent="codex", last_assistant_message="done")
+        [record] = self.records()
+        self.assertEqual(record["agent"], "codex")
+        self.assertEqual(record["message"], "done")
+
+
+if __name__ == "__main__":
+    unittest.main()

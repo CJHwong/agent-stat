@@ -29,6 +29,12 @@
 #   enough. Ghostty 1.4.0 and later report that tty per surface, which names the
 #   tab exactly. It rides on the ps call that already runs for agent_start, so it
 #   costs no extra fork.
+#
+# Why the tool call path forks so little:
+#   Every tool call runs this script twice, so each fork is paid hundreds of
+#   thousands of times. jq reads the payload straight from stdin and supplies the
+#   time and the day, so a plain event costs one uname and one jq. Measured on
+#   one machine, that took a call from 29 ms to 22 ms.
 
 set -u
 
@@ -56,9 +62,6 @@ emit_empty() {
     exit 0
 }
 
-payload=$(cat 2>/dev/null) || emit_empty
-[ -n "$payload" ] || emit_empty
-
 command -v jq >/dev/null 2>&1 || emit_empty
 
 # Host name, asked of this machine. It must not come from a cache file in the
@@ -68,38 +71,11 @@ host=$(uname -n 2>/dev/null) || host=
 host=${host%.local}
 [ -n "$host" ] || emit_empty
 
-# One date call for both the file name and the timestamp.
-stamp=$(date +"%Y-%m-%d %s" 2>/dev/null) || emit_empty
-day=${stamp% *}
-now=${stamp#* }
-[ -n "$day" ] && [ -n "$now" ] || emit_empty
-
 [ -d "$hosts" ] || mkdir -p "$hosts" 2>/dev/null || emit_empty
 [ -w "$hosts" ] || emit_empty
 
-# agent_start pins the pid to a process start time, so a recycled pid cannot look
-# like a live session. Only SessionStart pays for the ps call, which keeps the
-# per tool call path at one jq and one date.
-#
-# One ps call answers both. The start time is five fields and the tty is the last
-# one, so collapse the run of spaces between them and split on the final space. A
-# process with no terminal prints "??", which is recorded as no tty at all.
-start=null
-tty=
-case "$payload" in
-    *'"SessionStart"'*)
-        psline=$(ps -o lstart=,tty= -p "$agent_pid" 2>/dev/null | sed 's/  */ /g;s/^ //;s/ $//')
-        tty=${psline##* }
-        start=${psline% *}
-        [ -n "$start" ] || start=null
-        case "$tty" in
-            ''|'??') tty= ;;
-            *) tty=/dev/$tty ;;
-        esac
-        ;;
-esac
-
-# One jq call builds the whole record. The shape is fixed and the raw payload is
+# One jq call builds the whole record, and prints the local day in front of it
+# so the file name and the timestamp come from one clock read. The shape is fixed and the raw payload is
 # never dumped, so lines stay small enough that concurrent appends are atomic and
 # the reader never has to know either tool full payload schema.
 #
@@ -132,16 +108,13 @@ fi
 #
 # Keep comments out of the program below. See rule 4 at the top of this file.
 make_record() {
-    printf '%s' "$payload" | jq -c \
+    jq -r \
     --rawfile names "$1" \
     --arg agent "$agent" \
-    --argjson ts "$now" \
     --arg pid "$agent_pid" \
-    --arg start "$start" \
     --arg term "${TERM_PROGRAM-}" \
     --arg tmux "${TMUX_PANE-}" \
-    --arg tmux_socket "$tmux_socket" \
-    --arg tty "$tty" '
+    --arg tmux_socket "$tmux_socket" '
     def codex_title($session):
         reduce ($names | split("\n")[] | fromjson?
                 | select(type == "object" and .id == $session)
@@ -149,20 +122,21 @@ make_record() {
             as $name (null; $name)
         | if . == null then null
           else (gsub("[\\n\\r\\t]+"; " ") | .[0:200]) end;
-    select((.agent_id // null) == null
+    now as $now
+    | select((.agent_id // null) == null
            or .hook_event_name == "SubagentStart"
            or .hook_event_name == "SubagentStop")
     | .session_id as $session
     | {
         v: 1,
-        ts: $ts,
+        ts: ($now | floor),
         agent: $agent,
         agent_pid: ($pid | tonumber? // 0),
-        agent_start: (if $start == "null" then null else $start end),
+        agent_start: null,
         term: (if $term == "" then null else $term end),
         tmux: (if $tmux == "" then null else $tmux end),
         tmux_socket: (if $tmux_socket == "" then null else $tmux_socket end),
-        tty: (if $tty == "" then null else $tty end),
+        tty: null,
         event: (.hook_event_name // "unknown"),
         source: (.source // null),
         agent_id: (.agent_id // null),
@@ -182,14 +156,49 @@ make_record() {
               else (gsub("[\\n\\r\\t]+"; " ") | .[0:120])
               end
         )
-    }' 2>/dev/null
+    }
+    | "\($now | localtime | strftime("%Y-%m-%d")) \(tojson)"' 2>/dev/null
 }
 
-# An atomic index replacement can remove the selected file before jq opens it.
-# Retry without the index so a failed name lookup never drops the event.
-record=$(make_record "$names_file") || record=$(make_record /dev/null) || emit_empty
+# With no index, jq reads stdin itself. With an index, keep a copy of the payload:
+# an atomic index replacement can remove the file before jq opens it, and the
+# retry without the index must still have the event to record.
+if [ "$names_file" = /dev/null ]; then
+    record=$(make_record /dev/null) || emit_empty
+else
+    payload=$(cat 2>/dev/null) || emit_empty
+    record=$(printf '%s' "$payload" | make_record "$names_file") \
+        || record=$(printf '%s' "$payload" | make_record /dev/null) || emit_empty
+fi
 
 [ -n "$record" ] || emit_empty
+day=${record%% *}
+record=${record#* }
+[ -n "$day" ] && [ -n "$record" ] || emit_empty
+
+# agent_start pins the pid to a process start time, so a recycled pid cannot look
+# like a live session. Only SessionStart pays for the ps call and a second jq.
+# The test reads the built record, where the event name is a real field, and not
+# the payload, where a tool argument can carry the same word.
+#
+# One ps call answers both. The start time is five fields and the tty is the last
+# one, so collapse the run of spaces between them and split on the final space. A
+# process with no terminal prints "??", which is recorded as no tty at all. If
+# the second jq fails, the record keeps null fields rather than being dropped.
+case "$record" in
+    *'"event":"SessionStart"'*)
+        psline=$(ps -o lstart=,tty= -p "$agent_pid" 2>/dev/null | sed 's/  */ /g;s/^ //;s/ $//')
+        tty=${psline##* }
+        start=${psline% *}
+        case "$tty" in
+            ''|'??') tty= ;;
+            *) tty=/dev/$tty ;;
+        esac
+        filled=$(printf '%s' "$record" | jq -c --arg start "$start" --arg tty "$tty" '
+            .agent_start = (if $start == "" then null else $start end)
+            | .tty = (if $tty == "" then null else $tty end)' 2>/dev/null) && [ -n "$filled" ] && record=$filled
+        ;;
+esac
 
 # Single append. Keep the record under 4 KB so the kernel writes it whole even
 # when several agents fire hooks at the same moment.
